@@ -18,23 +18,55 @@ import (
 	"github.com/gosnmp/gomib/cmd/internal/cliutil"
 )
 
+const (
+	loadComplete = "complete"
+	loadPartial  = "partial"
+	loadFailed   = "failed"
+)
+
+type loadOutcome struct {
+	Status               string   `json:"status"`
+	Error                string   `json:"error,omitempty"`
+	ParseErrors          int      `json:"parse_errors,omitempty"`
+	UnresolvedReferences int      `json:"unresolved_references,omitempty"`
+	Diagnostics          []string `json:"diagnostics,omitempty"`
+}
+
+func newLoadOutcome(hasTree bool, err error) loadOutcome {
+	outcome := loadOutcome{Status: loadComplete}
+	if err != nil {
+		outcome.Status = loadPartial
+		outcome.Error = err.Error()
+	}
+	if !hasTree {
+		outcome.Status = loadFailed
+	}
+	return outcome
+}
+
 // ComparisonResult holds the results of comparing gomib against net-snmp.
 type ComparisonResult struct {
-	TotalNetSnmp     int                `json:"total_netsnmp"`
-	TotalGomib       int                `json:"total_gomib"`
-	MatchedNodes     int                `json:"matched_nodes"`
-	Unavailable      []UnavailableField `json:"unavailable,omitempty"`
-	Mismatches       []Mismatch         `json:"mismatches,omitempty"`
-	MissingInGomib   []string           `json:"missing_in_gomib,omitempty"`
-	MissingInNetSnmp []string           `json:"missing_in_netsnmp,omitempty"`
-	Summary          FieldCounts        `json:"summary"`
+	NetSnmpLoad          loadOutcome        `json:"netsnmp_load"`
+	GomibLoad            loadOutcome        `json:"gomib_load"`
+	UnconfirmedInGomib   []string           `json:"unconfirmed_in_gomib,omitempty"`
+	UnconfirmedInNetSnmp []string           `json:"unconfirmed_in_netsnmp,omitempty"`
+	TotalNetSnmp         int                `json:"total_netsnmp"`
+	TotalGomib           int                `json:"total_gomib"`
+	MatchedNodes         int                `json:"matched_nodes"`
+	Unavailable          []UnavailableField `json:"unavailable,omitempty"`
+	Mismatches           []Mismatch         `json:"mismatches,omitempty"`
+	MissingInGomib       []string           `json:"missing_in_gomib,omitempty"`
+	MissingInNetSnmp     []string           `json:"missing_in_netsnmp,omitempty"`
+	Summary              FieldCounts        `json:"summary"`
 }
 
 type UnavailableField struct {
-	OID    string `json:"oid"`
-	Field  string `json:"field"`
-	Side   string `json:"side"`
-	Reason string `json:"reason"`
+	Gomib   string `json:"gomib,omitempty"`
+	NetSnmp string `json:"netsnmp,omitempty"`
+	OID     string `json:"oid"`
+	Field   string `json:"field"`
+	Side    string `json:"side"`
+	Reason  string `json:"reason"`
 }
 
 // Mismatch describes a difference between gomib and net-snmp.
@@ -54,6 +86,7 @@ type Mismatch struct {
 
 // FieldCounts tracks match/mismatch counts per field.
 type FieldCounts struct {
+	Definition   CountPair `json:"definition"`
 	Type         CountPair `json:"type"`
 	Access       CountPair `json:"access"`
 	Status       CountPair `json:"status"`
@@ -85,7 +118,7 @@ func (c *cli) cmdCompare(args []string) int {
 	var categorize bool
 	var investigateOnly bool
 
-	fs.StringVar(&fieldFilter, "field", "", "Show only mismatches for this field (type, access, status, enums, index, augments, hint, tc_name, units, ranges, defval, bits, varbinds)")
+	fs.StringVar(&fieldFilter, "field", "", "Show only mismatches for this field (definition, type, access, status, enums, index, augments, hint, tc_name, units, ranges, defval, bits, varbinds)")
 	fs.IntVar(&exampleLimit, "limit", 5, "Number of examples to show per category (0 for all)")
 	fs.BoolVar(&categorize, "categorize", false, "Categorize mismatches by likely cause")
 	fs.BoolVar(&investigateOnly, "investigate", false, "Only show mismatches that need investigation (hide known benign differences)")
@@ -110,6 +143,10 @@ Options:
 		return 1
 	}
 
+	if exampleLimit < 0 {
+		cliutil.PrintError("-limit must be zero or greater")
+		return 1
+	}
 	modules := fs.Args()
 	mibPaths := c.paths
 
@@ -121,18 +158,9 @@ Options:
 	defer cleanup()
 
 	fmt.Fprintln(os.Stderr, "Loading MIBs with net-snmp...")
-	netsnmpNodes, _, err := loadNetSnmpNodes(mibPaths, modules)
-	if err != nil {
-		cliutil.PrintError("net-snmp load failed: %v", err)
-		return 1
-	}
-
-	fmt.Fprintln(os.Stderr, "Loading MIBs with mib...")
-	gomibNodes, err := loadGomibNodes(mibPaths, modules)
-	if err != nil {
-		cliutil.PrintError("gomib load failed: %v", err)
-		return 1
-	}
+	netsnmpNodes, nativeLoad := loadNativeWithDiagnostics(mibPaths, modules)
+	fmt.Fprintln(os.Stderr, "Loading MIBs with gomib...")
+	gomibNodes, gomibLoad := loadGomibNodes(mibPaths, modules)
 
 	netsnmpNodes, gomibNodes = comparisonNodes(netsnmpNodes, gomibNodes, modules)
 
@@ -140,7 +168,24 @@ Options:
 
 	result := compareNodes(netsnmpNodes, gomibNodes)
 
-	return c.writeComparison(out, result, fieldFilter, exampleLimit, categorize, investigateOnly)
+	result.setLoadOutcomes(nativeLoad, gomibLoad)
+	code := c.writeComparison(out, result, fieldFilter, exampleLimit, categorize, investigateOnly)
+	if nativeLoad.Status != loadComplete || gomibLoad.Status != loadComplete {
+		return 1
+	}
+	return code
+}
+
+// Absence on an incomplete side cannot establish a missing definition.
+func (r *ComparisonResult) setLoadOutcomes(nativeLoad, gomibLoad loadOutcome) {
+	r.NetSnmpLoad = nativeLoad
+	r.GomibLoad = gomibLoad
+	if nativeLoad.Status != loadComplete {
+		r.UnconfirmedInNetSnmp, r.MissingInNetSnmp = r.MissingInNetSnmp, nil
+	}
+	if gomibLoad.Status != loadComplete {
+		r.UnconfirmedInGomib, r.MissingInGomib = r.MissingInGomib, nil
+	}
 }
 
 func (c *cli) writeComparison(out io.Writer, result *ComparisonResult, fieldFilter string, exampleLimit int, categorize, investigateOnly bool) int {
@@ -225,6 +270,8 @@ func (r *ComparisonResult) recordMismatch(counts *CountPair, oid, field, gomibVa
 
 func (n *NormalizedNode) fieldSource(field string) (module, name string) {
 	switch field {
+	case "definition":
+		return n.Module, n.Name
 	case "type":
 		if n.NodeType != "OBJECT-TYPE" {
 			return n.Module, n.Name
@@ -278,9 +325,13 @@ func compareNodes(netsnmp, gomib map[string]*NormalizedNode) *ComparisonResult {
 
 		result.MatchedNodes++
 
+		// Different preferred definitions are observable even if their fields agree.
+		if nsNode.Module != "" && nsNode.Name != "" && gNode.Module != "" && gNode.Name != "" {
+			result.compareStringField(&result.Summary.Definition, oid, "definition", gNode.Module+"::"+gNode.Name, nsNode.Module+"::"+nsNode.Name, eq, gNode, nsNode)
+		}
 		// String fields: match / mismatch / missing
-		if (nsNode.Type == "OTHER" || nsNode.Type == "UNKNOWN") && gNode.Type != "" && gNode.Type != "OTHER" {
-			result.Unavailable = append(result.Unavailable, UnavailableField{oid, "type", "net-snmp", "no specific native type code"})
+		if nsNode.Type == "UNKNOWN" || (nsNode.Type == "OTHER" && gNode.Type != "" && gNode.Type != "OTHER") {
+			result.Unavailable = append(result.Unavailable, UnavailableField{OID: oid, Field: "type", Side: "net-snmp", Reason: "no specific native type code", Gomib: gNode.Type, NetSnmp: nsNode.Type})
 		} else if nsNode.Type != "OTHER" && nsNode.Type != "UNKNOWN" && (nsNode.Type != "" || gNode.Type != "") {
 			result.compareStringField(&result.Summary.Type, oid, "type", gNode.Type, nsNode.Type, typesEquivalent, gNode, nsNode)
 		}
@@ -318,7 +369,7 @@ func compareNodes(netsnmp, gomib map[string]*NormalizedNode) *ComparisonResult {
 			result.compareStringField(&result.Summary.Augments, oid, "augments", gNode.Augments, nsNode.Augments, eq, gNode, nsNode)
 		}
 		if gNode.rangesUnavailable {
-			result.Unavailable = append(result.Unavailable, UnavailableField{oid, "ranges", "gomib", "constraint endpoint cannot be represented as int64"})
+			result.Unavailable = append(result.Unavailable, UnavailableField{OID: oid, Field: "ranges", Side: "gomib", Reason: "constraint endpoint cannot be represented as int64", NetSnmp: rangesString(nsNode.Ranges)})
 		} else if len(nsNode.Ranges) > 0 || len(gNode.Ranges) > 0 {
 			result.compareCollectionField(&result.Summary.Ranges, oid, "ranges",
 				rangesString(gNode.Ranges), rangesString(nsNode.Ranges),
@@ -554,6 +605,8 @@ func printComparisonResult(w io.Writer, result *ComparisonResult, exampleLimit i
 	fmt.Fprintln(w, "GOMIB vs NET-SNMP COMPARISON RESULTS")
 	fmt.Fprintln(w, strings.Repeat("=", 70))
 
+	printLoadOutcome(w, "net-snmp", result.NetSnmpLoad, exampleLimit)
+	printLoadOutcome(w, "gomib", result.GomibLoad, exampleLimit)
 	fmt.Fprintf(w, "\nNode counts:\n")
 	fmt.Fprintf(w, "  net-snmp nodes:      %6d\n", result.TotalNetSnmp)
 	fmt.Fprintf(w, "  gomib nodes:         %6d\n", result.TotalGomib)
@@ -562,6 +615,7 @@ func printComparisonResult(w io.Writer, result *ComparisonResult, exampleLimit i
 	fmt.Fprintf(w, "  missing in net-snmp: %6d\n", len(result.MissingInNetSnmp))
 
 	fmt.Fprintf(w, "\nField agreement (for common OIDs):\n")
+	printFieldAgreement(w, "definition", result.Summary.Definition)
 	printFieldAgreement(w, "type", result.Summary.Type)
 	printFieldAgreement(w, "access", result.Summary.Access)
 	printFieldAgreement(w, "status", result.Summary.Status)
@@ -577,9 +631,10 @@ func printComparisonResult(w io.Writer, result *ComparisonResult, exampleLimit i
 	printFieldAgreement(w, "varbinds", result.Summary.Varbinds)
 
 	if len(result.Unavailable) > 0 {
-		fmt.Fprintln(w, "\nUnavailable fields:")
-		for _, v := range result.Unavailable {
-			fmt.Fprintf(w, "  %s %s (%s): %s\n", v.OID, v.Field, v.Side, v.Reason)
+		fmt.Fprintf(w, "\nUnavailable fields (%d):\n", len(result.Unavailable))
+		limit := displayLimit(len(result.Unavailable), exampleLimit)
+		for _, v := range result.Unavailable[:limit] {
+			fmt.Fprintf(w, "  %s %s (%s): %s; gomib=%q net-snmp=%q\n", v.OID, v.Field, v.Side, v.Reason, v.Gomib, v.NetSnmp)
 		}
 	}
 	if len(result.Mismatches) > 0 {
@@ -592,7 +647,7 @@ func printComparisonResult(w io.Writer, result *ComparisonResult, exampleLimit i
 		fmt.Fprintf(w, "  benign:      %6d  (known representation differences)\n", benign)
 		fmt.Fprintf(w, "  investigate: %6d  (including module overlaps)\n", investigate+overlap)
 
-		fieldOrder := []string{"type", "access", "status", "enums", "index", "augments", "hint", "tc_name", "units", "ranges", "defval", "bits", "varbinds"}
+		fieldOrder := []string{"definition", "type", "access", "status", "enums", "index", "augments", "hint", "tc_name", "units", "ranges", "defval", "bits", "varbinds"}
 
 		if categorize || investigateOnly {
 			if investigateOnly {
@@ -634,15 +689,50 @@ func printComparisonResult(w io.Writer, result *ComparisonResult, exampleLimit i
 		}
 	}
 
-	if len(result.MissingInGomib) > 0 {
-		fmt.Fprintf(w, "\nMissing in gomib (first 20):\n")
-		limit := min(20, len(result.MissingInGomib))
-		for _, oid := range result.MissingInGomib[:limit] {
-			fmt.Fprintf(w, "  %s\n", oid)
-		}
-		if len(result.MissingInGomib) > limit {
-			fmt.Fprintf(w, "  ... and %d more\n", len(result.MissingInGomib)-limit)
-		}
+	printMissingOIDs(w, "Missing in gomib", result.MissingInGomib)
+	printMissingOIDs(w, "Missing in net-snmp", result.MissingInNetSnmp)
+	printMissingOIDs(w, "Unconfirmed in gomib (incomplete load)", result.UnconfirmedInGomib)
+	printMissingOIDs(w, "Unconfirmed in net-snmp (incomplete load)", result.UnconfirmedInNetSnmp)
+}
+
+func displayLimit(total, limit int) int {
+	if limit <= 0 {
+		return total
+	}
+	return min(total, limit)
+}
+
+func printLoadOutcome(w io.Writer, name string, outcome loadOutcome, limit int) {
+	fmt.Fprintf(w, "\n%s load: %s\n", name, outcome.Status)
+	if outcome.Error != "" {
+		fmt.Fprintln(w, " ", outcome.Error)
+	}
+	if outcome.ParseErrors > 0 {
+		fmt.Fprintf(w, "  parse errors: %d\n", outcome.ParseErrors)
+	}
+	if outcome.UnresolvedReferences > 0 {
+		fmt.Fprintf(w, "  unresolved references: %d\n", outcome.UnresolvedReferences)
+	}
+	shown := displayLimit(len(outcome.Diagnostics), limit)
+	for _, line := range outcome.Diagnostics[:shown] {
+		fmt.Fprintln(w, " ", line)
+	}
+	if shown < len(outcome.Diagnostics) {
+		fmt.Fprintf(w, "  ... and %d more diagnostics (-limit 0 for all)\n", len(outcome.Diagnostics)-shown)
+	}
+}
+
+func printMissingOIDs(w io.Writer, label string, oids []string) {
+	if len(oids) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "\n%s (%d):\n", label, len(oids))
+	limit := min(20, len(oids))
+	for _, oid := range oids[:limit] {
+		fmt.Fprintf(w, "  %s\n", oid)
+	}
+	if len(oids) > limit {
+		fmt.Fprintf(w, "  ... and %d more\n", len(oids)-limit)
 	}
 }
 
@@ -659,7 +749,7 @@ func printOverlapFindings(w io.Writer, mismatches []Mismatch, limit int) {
 	if len(oids) == 0 {
 		return
 	}
-	fmt.Fprintf(w, "\n  Module selection differs at %d OIDs:\n", len(oids))
+	fmt.Fprintf(w, "\n  Module selection differences (OIDs: %d):\n", len(oids))
 	if limit > 0 && len(oids) > limit {
 		oids = oids[:limit]
 	}
@@ -672,7 +762,9 @@ func printOverlapFindings(w io.Writer, mismatches []Mismatch, limit int) {
 			if i == 0 || m.GomibModule != rows[i-1].GomibModule || m.GomibName != rows[i-1].GomibName {
 				fmt.Fprintf(w, "      gomib=%s::%s net-snmp=%s::%s\n", m.GomibModule, m.GomibName, m.NetSnmpModule, m.Name)
 			}
-			fmt.Fprintf(w, "        %s: gomib=%q net-snmp=%q\n", m.Field, m.Gomib, m.NetSnmp)
+			if m.Field != "definition" {
+				fmt.Fprintf(w, "        %s: gomib=%q net-snmp=%q\n", m.Field, m.Gomib, m.NetSnmp)
+			}
 		}
 	}
 	if len(oids) < len(byOID) {

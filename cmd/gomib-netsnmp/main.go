@@ -45,6 +45,13 @@ func main() {
 }
 
 func run() int {
+	if len(os.Args) == 2 && os.Args[1] == nativeWorkerArg {
+		if err := runNativeWorker(os.Stdin, os.Stdout); err != nil {
+			cliutil.PrintError("net-snmp worker: %v", err)
+			return 1
+		}
+		return 0
+	}
 	flags, cmd, cmdArgs, errMsg := cliutil.ParseCGOArgs(os.Args[1:])
 	if errMsg != "" {
 		cliutil.PrintError("%s", errMsg)

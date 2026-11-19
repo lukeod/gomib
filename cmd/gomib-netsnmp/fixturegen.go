@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -85,12 +86,15 @@ func generateFixture(mibPaths []string, module string) (data []byte, nodeCount i
 		return nil, 0, err
 	}
 	modules := []string{module}
-	nodes, parseErrors, err := loadNetSnmpNodes(mibPaths, modules)
-	if err != nil {
-		return nil, 0, err
+	nodes, outcome := loadNativeWithDiagnostics(mibPaths, modules)
+	for _, msg := range outcome.Diagnostics {
+		fmt.Fprintln(os.Stderr, msg)
 	}
-	if parseErrors > 0 {
-		return nil, 0, fmt.Errorf("net-snmp reported %d parse error(s) loading %s", parseErrors, module)
+	if outcome.Error != "" {
+		return nil, 0, errors.New(outcome.Error)
+	}
+	if outcome.ParseErrors > 0 || outcome.UnresolvedReferences > 0 {
+		return nil, 0, fmt.Errorf("net-snmp loading %s: %d parse errors, %d unresolved OIDs", module, outcome.ParseErrors, outcome.UnresolvedReferences)
 	}
 	filtered := filterByModules(nodes, modules)
 	normalizeAnonymousLabels(filtered)

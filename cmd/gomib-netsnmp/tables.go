@@ -89,9 +89,9 @@ Options:
 	}
 
 	fmt.Fprintln(os.Stderr, "Loading MIBs with mib...")
-	gomibNodes, err := loadGomibNodes(mibPaths, modules)
-	if err != nil {
-		cliutil.PrintError("gomib load failed: %v", err)
+	gomibNodes, outcome := loadGomibNodes(mibPaths, modules)
+	if outcome.Error != "" {
+		cliutil.PrintError("gomib load failed: %s", outcome.Error)
 		return 1
 	}
 

@@ -5,6 +5,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -12,6 +14,14 @@ import (
 	"github.com/gosnmp/gomib/internal/model"
 	"github.com/gosnmp/gomib/internal/testutil"
 )
+
+// Worker subprocesses launched by these tests use the test executable.
+func TestMain(m *testing.M) {
+	if len(os.Args) == 2 && os.Args[1] == nativeWorkerArg {
+		os.Exit(run())
+	}
+	os.Exit(m.Run())
+}
 
 func TestCompareFieldsAtAliasedOID(t *testing.T) {
 	node := model.GetOrCreateChild(model.NewMib().Root(), 1)
@@ -82,7 +92,7 @@ func TestCompareModuleOverlap(t *testing.T) {
 			overlaps++
 		}
 	}
-	if overlaps != 3 {
+	if overlaps != 4 {
 		t.Fatalf("investigate JSON overlaps: %+v", filtered.Mismatches)
 	}
 }
@@ -141,9 +151,9 @@ func TestCompareModuleNodeKinds(t *testing.T) {
 	if err != nil || parseErrors != 0 {
 		t.Fatalf("net-snmp load: %d parse errors, %v", parseErrors, err)
 	}
-	gs, err := loadGomibNodes(paths, modules)
-	if err != nil {
-		t.Fatal(err)
+	gs, outcome := loadGomibNodes(paths, modules)
+	if outcome.Status != loadComplete {
+		t.Fatal(outcome)
 	}
 	for _, tree := range []map[string]*NormalizedNode{ns, gs} {
 		n := tree[oid]
@@ -227,5 +237,100 @@ func TestInvestigateAccessAndStringDefaults(t *testing.T) {
 		if len(defaults.Mismatches) != 1 || defaults.Mismatches[0].Gomib != `"a b"` || defaults.Mismatches[0].NetSnmp != `"ab"` {
 			t.Fatal(defaults)
 		}
+	}
+}
+
+func TestComparePartialLoads(t *testing.T) {
+	c := cli{paths: []string{testutil.PrimaryCorpusDir(t)}, outputFile: filepath.Join(t.TempDir(), "comparison.json"), jsonOutput: true}
+	if code := c.cmdCompare([]string{"IF-MIB", "ABSENT-TEST-MIB"}); code != 1 {
+		t.Fatalf("partial load exited %d", code)
+	}
+	data, err := os.ReadFile(c.outputFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r ComparisonResult
+	if err := json.Unmarshal(data, &r); err != nil {
+		t.Fatal(err)
+	}
+	if r.MatchedNodes == 0 || r.Summary.Type.Match == 0 || r.NetSnmpLoad.Status != loadPartial || r.NetSnmpLoad.ParseErrors == 0 || r.GomibLoad.Status != loadPartial || !strings.Contains(r.GomibLoad.Error, "ABSENT-TEST-MIB") {
+		t.Fatalf("unexpected partial report: %+v, %+v, %d matched", r.NetSnmpLoad, r.GomibLoad, r.MatchedNodes)
+	}
+	if !strings.Contains(strings.Join(r.NetSnmpLoad.Diagnostics, "\n"), "ABSENT-TEST-MIB") {
+		t.Fatal(r.NetSnmpLoad)
+	}
+}
+
+func TestCompareIncompleteAbsences(t *testing.T) {
+	ns := map[string]*NormalizedNode{"1": {}, "2": {}}
+	gs := map[string]*NormalizedNode{"1": {}, "3": {}}
+	for _, status := range []string{loadPartial, loadFailed} {
+		for _, incomplete := range []string{"gomib", "net-snmp"} {
+			r := compareNodes(ns, gs)
+			native, goLoad := loadOutcome{Status: loadComplete}, loadOutcome{Status: loadComplete}
+			if incomplete == "gomib" {
+				goLoad.Status = status
+			} else {
+				native.Status = status
+			}
+			r.setLoadOutcomes(native, goLoad)
+			var report strings.Builder
+			printComparisonResult(&report, r, 0, false, true)
+			if !strings.Contains(report.String(), "Unconfirmed in "+incomplete) {
+				t.Fatal(report.String())
+			}
+			if incomplete == "gomib" {
+				if !slices.Equal(r.UnconfirmedInGomib, []string{"2"}) || len(r.MissingInGomib) != 0 || !slices.Equal(r.MissingInNetSnmp, []string{"3"}) {
+					t.Fatal(r)
+				}
+			} else if !slices.Equal(r.UnconfirmedInNetSnmp, []string{"3"}) || len(r.MissingInNetSnmp) != 0 || !slices.Equal(r.MissingInGomib, []string{"2"}) {
+				t.Fatal(r)
+			}
+		}
+	}
+}
+
+func TestInvestigateOverlapWithIdenticalFields(t *testing.T) {
+	ns := map[string]*NormalizedNode{"1": {Module: "BASE", Name: "a", Type: "INTEGER"}}
+	gs := map[string]*NormalizedNode{"1": {Module: "ALIAS", Name: "b", Type: "Integer32"}}
+	r := investigateJSON(t, ns, gs, "")
+	if len(r.Mismatches) != 1 {
+		t.Fatal(r.Mismatches)
+	}
+	m := r.Mismatches[0]
+	if m.Field != "definition" || !m.ModuleOverlap || m.Gomib != "ALIAS::b" || m.NetSnmp != "BASE::a" || m.OID != "1" {
+		t.Fatal(m)
+	}
+}
+
+func TestUnresolvedNativeOID(t *testing.T) {
+	dir := t.TempDir()
+	const module = "ORPHAN-MIB"
+	const source = `ORPHAN-MIB DEFINITIONS ::= BEGIN
+present OBJECT IDENTIFIER ::= { iso 713 }
+absent OBJECT IDENTIFIER ::= { unknownParent 1 }
+END`
+	if err := os.WriteFile(filepath.Join(dir, module+".txt"), []byte(source), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nodes, outcome := loadNativeWithDiagnostics([]string{dir}, []string{module})
+	if outcome.Status != loadPartial || outcome.UnresolvedReferences != 1 || nodes["1.713"] == nil {
+		t.Fatal(outcome)
+	}
+	if _, _, err := generateFixture([]string{dir}, module); err == nil {
+		t.Fatal("generated an incomplete reference fixture")
+	}
+	// This load runs after an orphan was left behind in the previous one.
+	const clean = "CLEAN-MIB"
+	if err := os.WriteFile(filepath.Join(dir, clean+".txt"), []byte("CLEAN-MIB DEFINITIONS ::= BEGIN\ncleanLeaf OBJECT IDENTIFIER ::= { iso 714 }\nEND"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, count, err := generateFixture([]string{dir}, clean); err != nil || count != 1 {
+		t.Fatalf("following fixture: count=%d err=%v", count, err)
+	}
+	// A warning emitted before a later module linked the node is not a lost definition.
+	nodes["1.714"] = &NormalizedNode{Module: module, Name: "absent"}
+	if got := countUnresolvedNativeNodes(outcome.Diagnostics, nodes); got != 0 {
+		t.Fatalf("%d unresolved after adoption", got)
 	}
 }

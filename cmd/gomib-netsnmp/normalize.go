@@ -127,16 +127,16 @@ func loadNetSnmpNodes(mibPaths, modules []string) (nodes map[string]*NormalizedN
 	return nodes, parseErrors, nil
 }
 
-func loadGomibNodes(mibPaths, modules []string) (map[string]*NormalizedNode, error) {
+func loadGomibNodes(mibPaths, modules []string) (map[string]*NormalizedNode, loadOutcome) {
 	if len(mibPaths) == 0 {
-		return nil, errors.New("no MIB paths specified (use -p flag)")
+		return nil, newLoadOutcome(false, errors.New("no MIB paths specified (use -p flag)"))
 	}
 
 	var sources []gomib.Source
 	for _, p := range mibPaths {
 		src, err := gomib.Dir(p)
 		if err != nil {
-			return nil, fmt.Errorf("invalid path %s: %w", p, err)
+			return nil, newLoadOutcome(false, fmt.Errorf("invalid path %s: %w", p, err))
 		}
 		sources = append(sources, src)
 	}
@@ -157,8 +157,16 @@ func loadGomibNodes(mibPaths, modules []string) (map[string]*NormalizedNode, err
 		loadOpts = append(loadOpts, gomib.WithModules(modules...))
 	}
 	m, err = gomib.Load(ctx, loadOpts...)
-	if err != nil {
-		return nil, fmt.Errorf("gomib load failed: %w", err)
+	outcome := newLoadOutcome(m != nil, err)
+	if m == nil {
+		return nil, outcome
+	}
+	for _, diag := range m.Diagnostics() {
+		outcome.Diagnostics = append(outcome.Diagnostics, diag.String())
+	}
+	outcome.UnresolvedReferences = len(m.Unresolved())
+	if outcome.UnresolvedReferences > 0 {
+		outcome.Status = loadPartial
 	}
 
 	nodes := make(map[string]*NormalizedNode)
@@ -167,7 +175,7 @@ func loadGomibNodes(mibPaths, modules []string) (map[string]*NormalizedNode, err
 			nodes[n.OID] = n
 		}
 	}
-	return nodes, nil
+	return nodes, outcome
 }
 
 // normalizeGomibNode converts a single resolved mib.Node into a NormalizedNode.

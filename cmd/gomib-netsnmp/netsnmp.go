@@ -376,6 +376,10 @@ import (
 	"unsafe"
 )
 
+func enableNativeParseDiagnostics() {
+	C.netsnmp_ds_set_boolean(C.NETSNMP_DS_LIBRARY_ID, C.NETSNMP_DS_LIB_MIB_ERRORS, 1)
+}
+
 func readNetSnmpNodes(mibDir string, modules []string) (nodes map[string]*NormalizedNode, parseErrors int) {
 	cMibDir := C.CString(mibDir)
 	defer C.free(unsafe.Pointer(cMibDir))
