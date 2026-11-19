@@ -23,7 +23,7 @@ type NormalizedNode struct {
 	OID        string
 	Name       string
 	Module     string
-	Type       string // Normalized base type name
+	Type       string // Object syntax or SMI macro kind, as reported by net-snmp
 	Access     string
 	Status     string
 	Hint       string
@@ -40,6 +40,10 @@ type NormalizedNode struct {
 	NodeType     string         // NOTIFICATION-TYPE, TRAP-TYPE, OBJECT-TYPE, etc.
 	BitValues    map[int]string // BITS named values (separate from enums)
 	Reference    string         // REFERENCE clause
+
+	// Gomib's preferred OID owner can differ from its attached definitions.
+	objectModule       string
+	notificationModule string
 }
 
 // RangeInfo holds a min/max constraint pair.
@@ -91,43 +95,33 @@ func varbindsString(varbinds []string) string {
 	return "{ " + strings.Join(varbinds, ", ") + " }"
 }
 
-// loadNetSnmpNodes loads MIBs with net-snmp and returns normalized nodes.
+// loadNetSnmpNodes returns the normalized tree and the number of native parse errors.
 // net-snmp only reads flat directories, so all subdirectories are
 // discovered and joined into a colon-separated path.
-func loadNetSnmpNodes(mibPaths, modules []string) (map[string]*NormalizedNode, error) {
+func loadNetSnmpNodes(mibPaths, modules []string) (nodes map[string]*NormalizedNode, parseErrors int, err error) {
 	if len(mibPaths) == 0 {
-		return nil, errors.New("no MIB paths specified (use -p flag)")
+		return nil, 0, errors.New("no MIB paths specified (use -p flag)")
 	}
 
 	for _, root := range mibPaths {
 		info, err := os.Stat(root)
 		if err != nil {
-			return nil, fmt.Errorf("cannot access %s: %w", root, err)
+			return nil, 0, fmt.Errorf("cannot access %s: %w", root, err)
 		}
 		if !info.IsDir() {
-			return nil, fmt.Errorf("%s is not a directory", root)
+			return nil, 0, fmt.Errorf("%s is not a directory", root)
 		}
 	}
 
 	allDirs := cliutil.ExpandDirs(mibPaths)
 
 	if len(allDirs) > maxNetSnmpDirs {
-		return nil, fmt.Errorf("too many directories (%d > %d) - check your -p paths", len(allDirs), maxNetSnmpDirs)
+		return nil, 0, fmt.Errorf("too many directories (%d > %d) - check your -p paths", len(allDirs), maxNetSnmpDirs)
 	}
 
 	mibDir := strings.Join(allDirs, ":")
-	return readNetSnmpNodes(mibDir, modules), nil
-}
-
-// Load each fixture module with just its imports so other requested modules
-// cannot take ownership of its OIDs in net-snmp's shared tree.
-func loadFixtureNodes(mibPaths []string, module string) (map[string]*NormalizedNode, error) {
-	modules := []string{module}
-	nodes, err := loadNetSnmpNodes(mibPaths, modules)
-	if err != nil {
-		return nil, err
-	}
-	return filterByModules(nodes, modules), nil
+	nodes, parseErrors = readNetSnmpNodes(mibDir, modules)
+	return nodes, parseErrors, nil
 }
 
 func loadGomibNodes(mibPaths, modules []string) (map[string]*NormalizedNode, error) {
@@ -176,13 +170,14 @@ func loadGomibNodes(mibPaths, modules []string) (map[string]*NormalizedNode, err
 // normalizeGomibNode converts a single resolved mib.Node into a NormalizedNode.
 // Returns nil for nodes with no OID.
 func normalizeGomibNode(node *mib.Node) *NormalizedNode {
-	oid := node.OID().String()
-	if oid == "" {
+	oid := node.OID()
+	if len(oid) == 0 {
 		return nil
 	}
 
 	n := &NormalizedNode{
-		OID:        oid,
+		OID:        oid.String(),
+		NodeType:   gomibNodeType(node, oid),
 		Name:       node.Name(),
 		EnumValues: make(map[int]string),
 		BitValues:  make(map[int]string),
@@ -200,16 +195,52 @@ func normalizeGomibNode(node *mib.Node) *NormalizedNode {
 		normalizeGomibNotification(n, notif)
 	}
 
+	// Net-snmp uses one type code for object syntax and SMI macro kinds.
+	if n.NodeType != "OBJECT-TYPE" {
+		n.Type = n.NodeType
+	}
 	return n
 }
 
+func gomibNodeType(node *mib.Node, oid mib.OID) string {
+	switch node.Kind() {
+	case mib.KindNotification:
+		if notif := node.Notification(); notif != nil && notif.TrapInfo() != nil {
+			return "TRAP-TYPE"
+		}
+		return "NOTIFICATION-TYPE"
+	case mib.KindGroup:
+		if group := node.Group(); group != nil && group.IsNotificationGroup() {
+			return "NOTIFICATION-GROUP"
+		}
+		return "OBJECT-GROUP"
+	case mib.KindCompliance:
+		return "MODULE-COMPLIANCE"
+	case mib.KindCapability:
+		return "AGENT-CAPABILITIES"
+	case mib.KindNode:
+		if node.IsObjectIdentity() {
+			return "OBJECT-IDENTITY"
+		}
+		if mod := node.Module(); mod != nil && oid.Equal(mod.OID()) {
+			return "MODULE-IDENTITY"
+		}
+	}
+	if node.Kind().IsObjectType() {
+		return "OBJECT-TYPE"
+	}
+	return "OTHER"
+}
+
 func normalizeGomibObject(n *NormalizedNode, obj *mib.Object) {
+	if mod := obj.Module(); mod != nil {
+		n.objectModule = mod.Name()
+	}
 	n.Type = normalizeGomibType(obj.Type())
 	n.Access = obj.Access().String()
 	n.Status = obj.Status().String()
 	n.Units = obj.Units()
 	n.Hint = obj.EffectiveDisplayHint()
-	n.NodeType = "OBJECT-TYPE"
 	n.Kind = normalizeGomibKind(obj.Kind())
 	n.Reference = obj.Reference()
 
@@ -264,9 +295,11 @@ func normalizeGomibObject(n *NormalizedNode, obj *mib.Object) {
 }
 
 func normalizeGomibNotification(n *NormalizedNode, notif *mib.Notification) {
+	if mod := notif.Module(); mod != nil {
+		n.notificationModule = mod.Name()
+	}
 	n.Status = notif.Status().String()
 	n.Reference = notif.Reference()
-	n.NodeType = "NOTIFICATION-TYPE"
 	for _, vb := range notif.Objects() {
 		n.Varbinds = append(n.Varbinds, vb.Name())
 	}
@@ -293,14 +326,36 @@ func filterByModules(nodes map[string]*NormalizedNode, modules []string) map[str
 
 	modSet := make(map[string]bool)
 	for _, m := range modules {
-		modSet[m] = true
+		if m != "" {
+			modSet[m] = true
+		}
 	}
 
 	filtered := make(map[string]*NormalizedNode)
 	for oid, node := range nodes {
-		if modSet[node.Module] {
+		if modSet[node.Module] || modSet[node.objectModule] || modSet[node.notificationModule] {
 			filtered[oid] = node
 		}
 	}
 	return filtered
+}
+
+// comparisonNodes keeps both definitions of an OID selected by either tree.
+func comparisonNodes(netSnmpNodes, gomibNodes map[string]*NormalizedNode, modules []string) (selectedNetSnmp, selectedGomib map[string]*NormalizedNode) {
+	if len(modules) == 0 {
+		return netSnmpNodes, gomibNodes
+	}
+	selectedNetSnmp = filterByModules(netSnmpNodes, modules)
+	selectedGomib = filterByModules(gomibNodes, modules)
+	for oid := range selectedNetSnmp {
+		if node := gomibNodes[oid]; node != nil {
+			selectedGomib[oid] = node
+		}
+	}
+	for oid := range selectedGomib {
+		if node := netSnmpNodes[oid]; node != nil {
+			selectedNetSnmp[oid] = node
+		}
+	}
+	return selectedNetSnmp, selectedGomib
 }

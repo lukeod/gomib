@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	"github.com/gosnmp/gomib/cmd/internal/cliutil"
 )
@@ -42,21 +44,18 @@ Options:
 	}
 
 	fmt.Fprintln(os.Stderr, "Loading MIBs with net-snmp...")
+	exitCode := 0
 	for _, mod := range modules {
-		filtered, err := loadFixtureNodes(c.paths, mod)
+		data, count, err := generateFixture(c.paths, mod)
 		if err != nil {
-			cliutil.PrintError("net-snmp load failed for %s: %v", mod, err)
-			return 1
-		}
-		if len(filtered) == 0 {
-			fmt.Fprintf(os.Stderr, "warning: no nodes found for module %s\n", mod)
+			cliutil.PrintError("cannot generate fixture for %s: %v", mod, err)
+			exitCode = 1
 			continue
 		}
-
-		data, err := json.MarshalIndent(filtered, "", "  ")
-		if err != nil {
-			cliutil.PrintError("json marshal failed for %s: %v", mod, err)
-			return 1
+		if count == 0 {
+			cliutil.PrintError("no nodes found for module %s", mod)
+			exitCode = 1
+			continue
 		}
 
 		if outDir != "" {
@@ -69,11 +68,48 @@ Options:
 				cliutil.PrintError("cannot write %s: %v", path, err)
 				return 1
 			}
-			fmt.Fprintf(os.Stderr, "wrote %s (%d nodes)\n", path, len(filtered))
+			fmt.Fprintf(os.Stderr, "wrote %s (%d nodes)\n", path, count)
 		} else {
 			fmt.Println(string(data))
 		}
 	}
 
-	return 0
+	return exitCode
+}
+
+// generateFixture loads one module with its imports and encodes its nodes in
+// the JSON representation shared by fixturegen and validate.
+func generateFixture(mibPaths []string, module string) (data []byte, nodeCount int, err error) {
+	// MIBFILES can load additional MIBs from outside the requested paths.
+	if err := os.Unsetenv("MIBFILES"); err != nil {
+		return nil, 0, err
+	}
+	modules := []string{module}
+	nodes, parseErrors, err := loadNetSnmpNodes(mibPaths, modules)
+	if err != nil {
+		return nil, 0, err
+	}
+	if parseErrors > 0 {
+		return nil, 0, fmt.Errorf("net-snmp reported %d parse error(s) loading %s", parseErrors, module)
+	}
+	filtered := filterByModules(nodes, modules)
+	normalizeAnonymousLabels(filtered)
+	data, err = json.MarshalIndent(filtered, "", "  ")
+	return data, len(filtered), err
+}
+
+// Net-snmp numbers unnamed OID arcs with a process-wide counter. Use their
+// OID for a stable, unique fixture label, including when reading older files.
+func normalizeAnonymousLabels(nodes map[string]*NormalizedNode) {
+	const prefix = "anonymous#"
+	for oid, node := range nodes {
+		if node == nil {
+			continue
+		}
+		if suffix, ok := strings.CutPrefix(node.Name, prefix); ok {
+			if _, err := strconv.ParseUint(suffix, 10, 64); err == nil {
+				node.Name = prefix + oid
+			}
+		}
+	}
 }

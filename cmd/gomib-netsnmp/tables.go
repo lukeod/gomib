@@ -82,7 +82,7 @@ Options:
 	defer cleanup()
 
 	fmt.Fprintln(os.Stderr, "Loading MIBs with net-snmp...")
-	netsnmpNodes, err := loadNetSnmpNodes(mibPaths, modules)
+	netsnmpNodes, _, err := loadNetSnmpNodes(mibPaths, modules)
 	if err != nil {
 		cliutil.PrintError("net-snmp load failed: %v", err)
 		return 1
@@ -95,10 +95,7 @@ Options:
 		return 1
 	}
 
-	if len(modules) > 0 {
-		netsnmpNodes = filterByModules(netsnmpNodes, modules)
-		gomibNodes = filterByModules(gomibNodes, modules)
-	}
+	netsnmpNodes, gomibNodes = comparisonNodes(netsnmpNodes, gomibNodes, modules)
 
 	result := compareTables(netsnmpNodes, gomibNodes, *detailed)
 

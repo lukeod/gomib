@@ -379,10 +379,12 @@ import (
 	"unsafe"
 )
 
-func readNetSnmpNodes(mibDir string, modules []string) map[string]*NormalizedNode {
+func readNetSnmpNodes(mibDir string, modules []string) (nodes map[string]*NormalizedNode, parseErrors int) {
 	cMibDir := C.CString(mibDir)
 	defer C.free(unsafe.Pointer(cMibDir))
 
+	// Some net-snmp versions retain the error count across shutdown_mib calls.
+	before := C.get_mib_parse_error_count()
 	if len(modules) == 0 {
 		C.init_netsnmp(cMibDir)
 	} else {
@@ -391,7 +393,7 @@ func readNetSnmpNodes(mibDir string, modules []string) map[string]*NormalizedNod
 		C.init_netsnmp_modules(cMibDir, modList)
 	}
 	defer C.shutdown_mib()
-	return collectNetSnmpNodes()
+	return collectNetSnmpNodes(), int(C.get_mib_parse_error_count() - before)
 }
 
 func collectNetSnmpNodes() map[string]*NormalizedNode {

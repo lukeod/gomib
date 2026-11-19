@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"maps"
@@ -84,8 +85,14 @@ func validateFixtures(dir string, mibPaths []string) (*validationResult, error) 
 	result := &validationResult{FilesChecked: len(fixtures)}
 	for _, module := range slices.Sorted(maps.Keys(fixtures)) {
 		path := filepath.Join(dir, module+".json")
-		actual, err := loadFixtureNodes(mibPaths, module)
+		data, _, err := generateFixture(mibPaths, module)
 		if err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		// Decoding the generated fixture applies the same UTF-8 replacement
+		// to native MIB text as the fixture on disk.
+		var actual map[string]*NormalizedNode
+		if err := json.Unmarshal(data, &actual); err != nil {
 			return nil, fmt.Errorf("%s: %w", path, err)
 		}
 		result.compareFixture(path, fixtures[module], actual)
@@ -111,24 +118,55 @@ func readFixtures(dir string) (map[string]map[string]*NormalizedNode, error) {
 		if err != nil {
 			return nil, err
 		}
-		var nodes map[string]*NormalizedNode
-		decoder := json.NewDecoder(bytes.NewReader(data))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&nodes); err != nil {
+		nodes, err := decodeFixture(data)
+		if err != nil {
 			return nil, fmt.Errorf("%s: %w", path, err)
 		}
-		if len(bytes.Trim(data[decoder.InputOffset():], " \t\r\n")) != 0 {
-			return nil, fmt.Errorf("%s: trailing data after fixture", path)
-		}
-		if len(nodes) == 0 {
-			return nil, fmt.Errorf("%s contains no fixture nodes", path)
-		}
+		normalizeAnonymousLabels(nodes)
 		fixtures[module] = nodes
 	}
 	if len(fixtures) == 0 {
 		return nil, fmt.Errorf("no JSON fixtures in %s", dir)
 	}
 	return fixtures, nil
+}
+
+func decodeFixture(data []byte) (map[string]*NormalizedNode, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	delim, err := decoder.Token()
+	if err != nil {
+		return nil, err
+	}
+	if delim != json.Delim('{') {
+		return nil, errors.New("expected an object keyed by OID")
+	}
+	nodes := make(map[string]*NormalizedNode)
+	for decoder.More() {
+		key, err := decoder.Token()
+		if err != nil {
+			return nil, err
+		}
+		oid := key.(string) // JSON object keys are strings.
+		if _, exists := nodes[oid]; exists {
+			return nil, fmt.Errorf("duplicate OID %q", oid)
+		}
+		var node NormalizedNode
+		if err := decoder.Decode(&node); err != nil {
+			return nil, fmt.Errorf("OID %q: %w", oid, err)
+		}
+		nodes[oid] = &node
+	}
+	if _, err := decoder.Token(); err != nil {
+		return nil, err
+	}
+	if len(bytes.Trim(data[decoder.InputOffset():], " \t\r\n")) != 0 {
+		return nil, errors.New("trailing data after fixture")
+	}
+	if len(nodes) == 0 {
+		return nil, errors.New("contains no fixture nodes")
+	}
+	return nodes, nil
 }
 
 func (r *validationResult) compareFixture(path string, fixture, actual map[string]*NormalizedNode) {

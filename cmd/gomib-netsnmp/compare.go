@@ -38,6 +38,7 @@ type Mismatch struct {
 	NetSnmp       string `json:"netsnmp"`
 	GomibModule   string `json:"gomib_module,omitempty"`   // Module per gomib (for overlap detection)
 	NetSnmpModule string `json:"netsnmp_module,omitempty"` // Module per net-snmp (for overlap detection)
+	ModuleOverlap bool   `json:"module_overlap,omitempty"`
 }
 
 // FieldCounts tracks match/mismatch counts per field.
@@ -56,11 +57,12 @@ type FieldCounts struct {
 	Varbinds     CountPair `json:"varbinds"`
 }
 
-// CountPair holds match, mismatch, and missing counts.
+// CountPair counts field agreements, mismatches, missing values, and module overlaps.
 type CountPair struct {
-	Match    int `json:"match"`
-	Mismatch int `json:"mismatch"`
-	Missing  int `json:"missing,omitempty"` // one side has value, other doesn't
+	Match         int `json:"match"`
+	Mismatch      int `json:"mismatch"`
+	Missing       int `json:"missing,omitempty"`        // one side has value, other doesn't
+	ModuleOverlap int `json:"module_overlap,omitempty"` // differing values from two known modules
 }
 
 func (c *cli) cmdCompare(args []string) int {
@@ -107,7 +109,7 @@ Options:
 	defer cleanup()
 
 	fmt.Fprintln(os.Stderr, "Loading MIBs with net-snmp...")
-	netsnmpNodes, err := loadNetSnmpNodes(mibPaths, modules)
+	netsnmpNodes, _, err := loadNetSnmpNodes(mibPaths, modules)
 	if err != nil {
 		cliutil.PrintError("net-snmp load failed: %v", err)
 		return 1
@@ -120,10 +122,7 @@ Options:
 		return 1
 	}
 
-	if len(modules) > 0 {
-		netsnmpNodes = filterByModules(netsnmpNodes, modules)
-		gomibNodes = filterByModules(gomibNodes, modules)
-	}
+	netsnmpNodes, gomibNodes = comparisonNodes(netsnmpNodes, gomibNodes, modules)
 
 	fmt.Fprintf(os.Stderr, "net-snmp: %d nodes, gomib: %d nodes\n", len(netsnmpNodes), len(gomibNodes))
 
@@ -140,6 +139,17 @@ Options:
 	}
 
 	if c.jsonOutput {
+		if investigateOnly {
+			var investigate []Mismatch
+			for _, categories := range mismatchCategoriesByField(mismatchesByField(result.Mismatches)) {
+				for _, cat := range categories {
+					if cat.Class == classInvestigate {
+						investigate = append(investigate, cat.Mismatches...)
+					}
+				}
+			}
+			result.Mismatches = investigate
+		}
 		enc := json.NewEncoder(out)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(result); err != nil {
@@ -153,8 +163,25 @@ Options:
 	return 0
 }
 
-// makeMismatch creates a Mismatch, including module diff info if modules differ.
-func makeMismatch(oid, field, gomibVal, netsnmpVal string, gNode, nsNode *NormalizedNode) Mismatch {
+// compareStringField compares a string field, tracking match/mismatch/missing.
+func (r *ComparisonResult) compareStringField(counts *CountPair, oid, field, gVal, nsVal string, eq func(string, string) bool, gNode, nsNode *NormalizedNode) {
+	if eq(gVal, nsVal) {
+		counts.Match++
+		return
+	}
+	r.recordMismatch(counts, oid, field, gVal, nsVal, gNode, nsNode, gVal == "")
+}
+
+// compareCollectionField compares a collection field, tracking match/mismatch.
+func (r *ComparisonResult) compareCollectionField(counts *CountPair, oid, field, gFmt, nsFmt string, equal bool, gNode, nsNode *NormalizedNode) {
+	if equal {
+		counts.Match++
+		return
+	}
+	r.recordMismatch(counts, oid, field, gFmt, nsFmt, gNode, nsNode, false)
+}
+
+func (r *ComparisonResult) recordMismatch(counts *CountPair, oid, field, gomibVal, netsnmpVal string, gNode, nsNode *NormalizedNode, missing bool) {
 	m := Mismatch{
 		OID:     oid,
 		Name:    nsNode.Name,
@@ -163,34 +190,36 @@ func makeMismatch(oid, field, gomibVal, netsnmpVal string, gNode, nsNode *Normal
 		Gomib:   gomibVal,
 		NetSnmp: netsnmpVal,
 	}
-	if gNode.Module != nsNode.Module {
-		m.GomibModule = gNode.Module
+	if mod := gNode.fieldModule(field); mod != nsNode.Module {
+		m.ModuleOverlap = mod != "" && nsNode.Module != ""
+		m.GomibModule = mod
 		m.NetSnmpModule = nsNode.Module
 	}
-	return m
-}
-
-// compareStringField compares a string field, tracking match/mismatch/missing.
-func (r *ComparisonResult) compareStringField(counts *CountPair, oid, field, gVal, nsVal string, eq func(string, string) bool, gNode, nsNode *NormalizedNode) {
 	switch {
-	case eq(gVal, nsVal):
-		counts.Match++
-	case gVal != "":
-		counts.Mismatch++
-		r.Mismatches = append(r.Mismatches, makeMismatch(oid, field, gVal, nsVal, gNode, nsNode))
-	default:
+	case m.ModuleOverlap:
+		counts.ModuleOverlap++
+	case missing:
 		counts.Missing++
-		r.Mismatches = append(r.Mismatches, makeMismatch(oid, field, "", nsVal, gNode, nsNode))
+	default:
+		counts.Mismatch++
 	}
+	r.Mismatches = append(r.Mismatches, m)
 }
 
-// compareCollectionField compares a collection field, tracking match/mismatch.
-func (r *ComparisonResult) compareCollectionField(counts *CountPair, oid, field, gFmt, nsFmt string, equal bool, gNode, nsNode *NormalizedNode) {
-	if equal {
-		counts.Match++
-	} else {
-		counts.Mismatch++
-		r.Mismatches = append(r.Mismatches, makeMismatch(oid, field, gFmt, nsFmt, gNode, nsNode))
+func (n *NormalizedNode) fieldModule(field string) string {
+	switch field {
+	case "type":
+		if n.NodeType == "OBJECT-TYPE" {
+			return cmp.Or(n.objectModule, n.Module)
+		}
+		return n.Module
+	case "varbinds":
+		return cmp.Or(n.notificationModule, n.Module)
+	case "status":
+		// Notification normalization supplies status when both definitions exist.
+		return cmp.Or(n.notificationModule, n.objectModule, n.Module)
+	default:
+		return cmp.Or(n.objectModule, n.Module)
 	}
 }
 
@@ -499,31 +528,29 @@ func printComparisonResult(w io.Writer, result *ComparisonResult, exampleLimit i
 	fmt.Fprintf(w, "  missing in gomib:    %6d\n", len(result.MissingInGomib))
 	fmt.Fprintf(w, "  missing in net-snmp: %6d\n", len(result.MissingInNetSnmp))
 
-	fmt.Fprintf(w, "\nField accuracy (for common nodes):\n")
-	printFieldAccuracy(w, "type", result.Summary.Type)
-	printFieldAccuracy(w, "access", result.Summary.Access)
-	printFieldAccuracy(w, "status", result.Summary.Status)
-	printFieldAccuracy(w, "enums", result.Summary.Enums)
-	printFieldAccuracy(w, "index", result.Summary.Index)
-	printFieldAccuracy(w, "hint", result.Summary.Hint)
-	printFieldAccuracy(w, "tc_name", result.Summary.TCName)
-	printFieldAccuracy(w, "units", result.Summary.Units)
-	printFieldAccuracy(w, "ranges", result.Summary.Ranges)
-	printFieldAccuracy(w, "defval", result.Summary.DefaultValue)
-	printFieldAccuracy(w, "bits", result.Summary.Bits)
-	printFieldAccuracy(w, "varbinds", result.Summary.Varbinds)
+	fmt.Fprintf(w, "\nField agreement (for common OIDs):\n")
+	printFieldAgreement(w, "type", result.Summary.Type)
+	printFieldAgreement(w, "access", result.Summary.Access)
+	printFieldAgreement(w, "status", result.Summary.Status)
+	printFieldAgreement(w, "enums", result.Summary.Enums)
+	printFieldAgreement(w, "index", result.Summary.Index)
+	printFieldAgreement(w, "hint", result.Summary.Hint)
+	printFieldAgreement(w, "tc_name", result.Summary.TCName)
+	printFieldAgreement(w, "units", result.Summary.Units)
+	printFieldAgreement(w, "ranges", result.Summary.Ranges)
+	printFieldAgreement(w, "defval", result.Summary.DefaultValue)
+	printFieldAgreement(w, "bits", result.Summary.Bits)
+	printFieldAgreement(w, "varbinds", result.Summary.Varbinds)
 
 	if len(result.Mismatches) > 0 {
-		benign, investigate := countBenignAndInvestigate(result.Mismatches)
+		byField := mismatchesByField(result.Mismatches)
+		byCategory := mismatchCategoriesByField(byField)
+		overlap, benign, investigate := countMismatchCategories(byCategory)
 		fmt.Fprintf(w, "\nMismatch classification:\n")
 		fmt.Fprintf(w, "  total:       %6d\n", len(result.Mismatches))
+		fmt.Fprintf(w, "  module overlap: %3d  (different modules selected for the same OID)\n", overlap)
 		fmt.Fprintf(w, "  benign:      %6d  (known representation differences)\n", benign)
 		fmt.Fprintf(w, "  investigate: %6d  (potential real issues)\n", investigate)
-
-		byField := make(map[string][]Mismatch)
-		for i := range result.Mismatches {
-			byField[result.Mismatches[i].Field] = append(byField[result.Mismatches[i].Field], result.Mismatches[i])
-		}
 
 		fieldOrder := []string{"type", "access", "status", "enums", "index", "hint", "tc_name", "units", "ranges", "defval", "bits", "varbinds"}
 
@@ -534,11 +561,7 @@ func printComparisonResult(w io.Writer, result *ComparisonResult, exampleLimit i
 				fmt.Fprintf(w, "\nMismatches by field and category:\n")
 			}
 			for _, field := range fieldOrder {
-				mismatches, ok := byField[field]
-				if !ok || len(mismatches) == 0 {
-					continue
-				}
-				printCategorizedMismatches(w, field, mismatches, exampleLimit, investigateOnly)
+				printCategorizedMismatches(w, field, byCategory[field], exampleLimit, investigateOnly)
 			}
 		} else {
 			limitStr := fmt.Sprintf("up to %d each", exampleLimit)
@@ -558,8 +581,8 @@ func printComparisonResult(w io.Writer, result *ComparisonResult, exampleLimit i
 				}
 				for i := range mismatches[:limit] {
 					fmt.Fprintf(w, "    %s (%s::%s)\n", mismatches[i].OID, mismatches[i].Module, mismatches[i].Name)
-					if mismatches[i].GomibModule != "" && mismatches[i].NetSnmpModule != "" {
-						fmt.Fprintf(w, "      modules: gomib=%s net-snmp=%s\n", mismatches[i].GomibModule, mismatches[i].NetSnmpModule)
+					if mismatches[i].ModuleOverlap {
+						fmt.Fprintf(w, "      module overlap: gomib=%s net-snmp=%s\n", mismatches[i].GomibModule, mismatches[i].NetSnmpModule)
 					}
 					fmt.Fprintf(w, "      gomib=%q net-snmp=%q\n", mismatches[i].Gomib, mismatches[i].NetSnmp)
 				}
@@ -582,20 +605,27 @@ func printComparisonResult(w io.Writer, result *ComparisonResult, exampleLimit i
 	}
 }
 
+type mismatchClass uint8
+
+const (
+	classInvestigate mismatchClass = iota
+	classBenign
+	classModuleOverlap
+)
+
 // MismatchCategory describes a category of mismatch with likely cause.
 type MismatchCategory struct {
 	Name        string
 	Description string
-	Benign      bool // True if this is a known representation difference, not a real semantic mismatch
+	Class       mismatchClass
 	Mismatches  []Mismatch
 }
 
-func printCategorizedMismatches(w io.Writer, field string, mismatches []Mismatch, limit int, investigateOnly bool) {
-	categories := categorizeMismatches(field, mismatches)
-
-	var totalToShow int
+func printCategorizedMismatches(w io.Writer, field string, categories []MismatchCategory, limit int, investigateOnly bool) {
+	var total, totalToShow int
 	for _, cat := range categories {
-		if investigateOnly && cat.Benign {
+		total += len(cat.Mismatches)
+		if investigateOnly && cat.Class != classInvestigate {
 			continue
 		}
 		totalToShow += len(cat.Mismatches)
@@ -606,21 +636,21 @@ func printCategorizedMismatches(w io.Writer, field string, mismatches []Mismatch
 	}
 
 	if investigateOnly {
-		fmt.Fprintf(w, "\n  [%s] (%d investigate, %d total)\n", field, totalToShow, len(mismatches))
+		fmt.Fprintf(w, "\n  [%s] (%d investigate, %d total)\n", field, totalToShow, total)
 	} else {
-		fmt.Fprintf(w, "\n  [%s] (%d total)\n", field, len(mismatches))
+		fmt.Fprintf(w, "\n  [%s] (%d total)\n", field, total)
 	}
 
 	for _, cat := range categories {
 		if len(cat.Mismatches) == 0 {
 			continue
 		}
-		if investigateOnly && cat.Benign {
+		if investigateOnly && cat.Class != classInvestigate {
 			continue
 		}
 
 		benignTag := ""
-		if cat.Benign {
+		if cat.Class == classBenign {
 			benignTag = " [benign]"
 		}
 		fmt.Fprintf(w, "\n    %s (%d)%s - %s\n", cat.Name, len(cat.Mismatches), benignTag, cat.Description)
@@ -632,8 +662,8 @@ func printCategorizedMismatches(w io.Writer, field string, mismatches []Mismatch
 		for i := range cat.Mismatches[:showLimit] {
 			m := &cat.Mismatches[i]
 			fmt.Fprintf(w, "      %s (%s::%s)\n", m.OID, m.Module, m.Name)
-			if m.GomibModule != "" && m.NetSnmpModule != "" {
-				fmt.Fprintf(w, "        modules: gomib=%s net-snmp=%s\n", m.GomibModule, m.NetSnmpModule)
+			if m.ModuleOverlap {
+				fmt.Fprintf(w, "        module overlap: gomib=%s net-snmp=%s\n", m.GomibModule, m.NetSnmpModule)
 			}
 			fmt.Fprintf(w, "        gomib=%q net-snmp=%q\n", m.Gomib, m.NetSnmp)
 		}
@@ -644,6 +674,25 @@ func printCategorizedMismatches(w io.Writer, field string, mismatches []Mismatch
 }
 
 func categorizeMismatches(field string, mismatches []Mismatch) []MismatchCategory {
+	var overlaps, remaining []Mismatch
+	for i := range mismatches {
+		if mismatches[i].ModuleOverlap {
+			overlaps = append(overlaps, mismatches[i])
+		} else {
+			remaining = append(remaining, mismatches[i])
+		}
+	}
+	categories := categorizeField(field, remaining)
+	if len(overlaps) > 0 {
+		categories = append(categories, MismatchCategory{
+			Name: "module overlap", Description: "different modules selected for the same OID",
+			Class: classModuleOverlap, Mismatches: overlaps,
+		})
+	}
+	return categories
+}
+
+func categorizeField(field string, mismatches []Mismatch) []MismatchCategory {
 	switch field {
 	case "ranges":
 		return categorizeRanges(mismatches)
@@ -662,40 +711,48 @@ func categorizeMismatches(field string, mismatches []Mismatch) []MismatchCategor
 	case "index":
 		return categorizeIndex(mismatches)
 	default:
-		return []MismatchCategory{{Name: "uncategorized", Description: "all mismatches", Benign: false, Mismatches: mismatches}}
+		return []MismatchCategory{{Name: "uncategorized", Description: "all mismatches", Mismatches: mismatches}}
 	}
 }
 
-func countBenignAndInvestigate(mismatches []Mismatch) (benign, investigate int) {
+func mismatchesByField(mismatches []Mismatch) map[string][]Mismatch {
 	byField := make(map[string][]Mismatch)
 	for i := range mismatches {
 		byField[mismatches[i].Field] = append(byField[mismatches[i].Field], mismatches[i])
 	}
+	return byField
+}
 
-	for field, fieldMismatches := range byField {
-		categories := categorizeMismatches(field, fieldMismatches)
+func mismatchCategoriesByField(byField map[string][]Mismatch) map[string][]MismatchCategory {
+	result := make(map[string][]MismatchCategory)
+	for field, group := range byField {
+		result[field] = categorizeMismatches(field, group)
+	}
+	return result
+}
+
+func countMismatchCategories(byField map[string][]MismatchCategory) (overlap, benign, investigate int) {
+	for _, categories := range byField {
 		for _, cat := range categories {
-			if cat.Benign {
+			switch cat.Class {
+			case classModuleOverlap:
+				overlap += len(cat.Mismatches)
+			case classBenign:
 				benign += len(cat.Mismatches)
-			} else {
+			case classInvestigate:
 				investigate += len(cat.Mismatches)
 			}
 		}
 	}
 
-	return benign, investigate
+	return overlap, benign, investigate
 }
 
 func categorizeRanges(mismatches []Mismatch) []MismatchCategory {
-	var overlap, signedUnsigned, countDiff, valueDiff, other []Mismatch
+	var signedUnsigned, countDiff, valueDiff, other []Mismatch
 
 	for i := range mismatches {
 		m := &mismatches[i]
-		if m.GomibModule != "" && m.NetSnmpModule != "" {
-			overlap = append(overlap, mismatches[i])
-			continue
-		}
-
 		switch {
 		case isSignedUnsignedDiff(m.Gomib, m.NetSnmp):
 			signedUnsigned = append(signedUnsigned, mismatches[i])
@@ -709,24 +766,18 @@ func categorizeRanges(mismatches []Mismatch) []MismatchCategory {
 	}
 
 	return []MismatchCategory{
-		{Name: "overlap", Description: "same OID defined in different modules", Benign: true, Mismatches: overlap},
-		{Name: "signed/unsigned", Description: "net-snmp shows signed interpretation of unsigned values", Benign: true, Mismatches: signedUnsigned},
-		{Name: "range-count", Description: "different number of range constraints", Benign: false, Mismatches: countDiff},
-		{Name: "value-diff", Description: "different range values", Benign: false, Mismatches: valueDiff},
-		{Name: "other", Description: "uncategorized", Benign: false, Mismatches: other},
+		{Name: "signed/unsigned", Description: "net-snmp shows signed interpretation of unsigned values", Class: classBenign, Mismatches: signedUnsigned},
+		{Name: "range-count", Description: "different number of range constraints", Mismatches: countDiff},
+		{Name: "value-diff", Description: "different range values", Mismatches: valueDiff},
+		{Name: "other", Description: "uncategorized", Mismatches: other},
 	}
 }
 
 func categorizeDefval(mismatches []Mismatch) []MismatchCategory {
-	var overlap, quoteDiff, hexZeros, hexDiff, oidSymbolic, enumDiff, emptyVsValue, spaceDiff, other []Mismatch
+	var quoteDiff, hexZeros, hexDiff, oidSymbolic, enumDiff, emptyVsValue, spaceDiff, other []Mismatch
 
 	for i := range mismatches {
 		m := &mismatches[i]
-		if m.GomibModule != "" && m.NetSnmpModule != "" {
-			overlap = append(overlap, mismatches[i])
-			continue
-		}
-
 		gNorm := normalizeDefval(m.Gomib)
 		nNorm := normalizeDefval(m.NetSnmp)
 
@@ -754,15 +805,14 @@ func categorizeDefval(mismatches []Mismatch) []MismatchCategory {
 	}
 
 	return []MismatchCategory{
-		{Name: "overlap", Description: "same OID defined in different modules", Benign: true, Mismatches: overlap},
-		{Name: "quoting", Description: "only differs in quote/escape style", Benign: true, Mismatches: quoteDiff},
-		{Name: "whitespace", Description: "only differs in whitespace", Benign: true, Mismatches: spaceDiff},
-		{Name: "hex-zeros", Description: "gomib 0x0000... vs net-snmp 0 (same semantic value)", Benign: true, Mismatches: hexZeros},
-		{Name: "hex-format", Description: "hex string format difference", Benign: false, Mismatches: hexDiff},
-		{Name: "oid-symbolic", Description: "gomib numeric OID vs net-snmp symbolic name", Benign: false, Mismatches: oidSymbolic},
-		{Name: "enum-format", Description: "enum name vs numeric value", Benign: false, Mismatches: enumDiff},
-		{Name: "empty-vs-value", Description: "one side has value, other empty", Benign: false, Mismatches: emptyVsValue},
-		{Name: "other", Description: "uncategorized value difference", Benign: false, Mismatches: other},
+		{Name: "quoting", Description: "only differs in quote/escape style", Class: classBenign, Mismatches: quoteDiff},
+		{Name: "whitespace", Description: "only differs in whitespace", Class: classBenign, Mismatches: spaceDiff},
+		{Name: "hex-zeros", Description: "gomib 0x0000... vs net-snmp 0 (same semantic value)", Class: classBenign, Mismatches: hexZeros},
+		{Name: "hex-format", Description: "hex string format difference", Mismatches: hexDiff},
+		{Name: "oid-symbolic", Description: "gomib numeric OID vs net-snmp symbolic name", Mismatches: oidSymbolic},
+		{Name: "enum-format", Description: "enum name vs numeric value", Mismatches: enumDiff},
+		{Name: "empty-vs-value", Description: "one side has value, other empty", Mismatches: emptyVsValue},
+		{Name: "other", Description: "uncategorized value difference", Mismatches: other},
 	}
 }
 
@@ -814,15 +864,10 @@ func normalizeDefval(s string) string {
 }
 
 func categorizeStatus(mismatches []Mismatch) []MismatchCategory {
-	var overlap, deprecatedObsolete, currentMandatory, other []Mismatch
+	var deprecatedObsolete, currentMandatory, other []Mismatch
 
 	for i := range mismatches {
 		m := &mismatches[i]
-		if m.GomibModule != "" && m.NetSnmpModule != "" {
-			overlap = append(overlap, mismatches[i])
-			continue
-		}
-
 		g, n := strings.ToLower(m.Gomib), strings.ToLower(m.NetSnmp)
 		switch {
 		case (g == "deprecated" && n == "obsolete") || (g == "obsolete" && n == "deprecated"):
@@ -835,23 +880,17 @@ func categorizeStatus(mismatches []Mismatch) []MismatchCategory {
 	}
 
 	return []MismatchCategory{
-		{Name: "overlap", Description: "same OID defined in different modules", Benign: true, Mismatches: overlap},
-		{Name: "deprecated/obsolete", Description: "deprecated vs obsolete (often equivalent)", Benign: false, Mismatches: deprecatedObsolete},
-		{Name: "current/mandatory", Description: "SMIv1 mandatory vs SMIv2 current", Benign: true, Mismatches: currentMandatory},
-		{Name: "other", Description: "other status differences", Benign: false, Mismatches: other},
+		{Name: "deprecated/obsolete", Description: "deprecated vs obsolete (often equivalent)", Mismatches: deprecatedObsolete},
+		{Name: "current/mandatory", Description: "SMIv1 mandatory vs SMIv2 current", Class: classBenign, Mismatches: currentMandatory},
+		{Name: "other", Description: "other status differences", Mismatches: other},
 	}
 }
 
 func categorizeAccess(mismatches []Mismatch) []MismatchCategory {
-	var overlap, rwCreate, naReadOnly, other []Mismatch
+	var rwCreate, naReadOnly, other []Mismatch
 
 	for i := range mismatches {
 		m := &mismatches[i]
-		if m.GomibModule != "" && m.NetSnmpModule != "" {
-			overlap = append(overlap, mismatches[i])
-			continue
-		}
-
 		g, n := strings.ToLower(m.Gomib), strings.ToLower(m.NetSnmp)
 		switch {
 		case (g == "read-create" && n == "read-write") || (g == "read-write" && n == "read-create"):
@@ -864,52 +903,36 @@ func categorizeAccess(mismatches []Mismatch) []MismatchCategory {
 	}
 
 	return []MismatchCategory{
-		{Name: "overlap", Description: "same OID defined in different modules", Benign: true, Mismatches: overlap},
-		{Name: "read-write/read-create", Description: "SMIv1 read-write vs SMIv2 read-create", Benign: true, Mismatches: rwCreate},
-		{Name: "access-level", Description: "not-accessible vs read-only", Benign: false, Mismatches: naReadOnly},
-		{Name: "other", Description: "other access differences", Benign: false, Mismatches: other},
+		{Name: "read-write/read-create", Description: "SMIv1 read-write vs SMIv2 read-create", Class: classBenign, Mismatches: rwCreate},
+		{Name: "access-level", Description: "not-accessible vs read-only", Mismatches: naReadOnly},
+		{Name: "other", Description: "other access differences", Mismatches: other},
 	}
 }
 
 func categorizeType(mismatches []Mismatch) []MismatchCategory {
-	var overlap, networkAddr, intVariants, other []Mismatch
+	var networkAddr, other []Mismatch
 
 	for i := range mismatches {
 		m := &mismatches[i]
-		if m.GomibModule != "" && m.NetSnmpModule != "" {
-			overlap = append(overlap, mismatches[i])
-			continue
-		}
-
-		switch {
-		case strings.Contains(m.Gomib, "Address") || strings.Contains(m.NetSnmp, "Address"):
-			networkAddr = append(networkAddr, mismatches[i])
-		case strings.Contains(m.Gomib, "Integer") || strings.Contains(m.Gomib, "INTEGER") ||
-			strings.Contains(m.NetSnmp, "Integer") || strings.Contains(m.NetSnmp, "INTEGER"):
-			intVariants = append(intVariants, mismatches[i])
-		default:
-			other = append(other, mismatches[i])
+		g, n := normalizeTypeName(m.Gomib), normalizeTypeName(m.NetSnmp)
+		if (g == "NetworkAddress" && n == "IpAddress") || (g == "IpAddress" && n == "NetworkAddress") {
+			networkAddr = append(networkAddr, *m)
+		} else {
+			other = append(other, *m)
 		}
 	}
 
 	return []MismatchCategory{
-		{Name: "overlap", Description: "same OID defined in different modules", Benign: true, Mismatches: overlap},
-		{Name: "address-types", Description: "NetworkAddress vs IpAddress (SMIv1 legacy)", Benign: true, Mismatches: networkAddr},
-		{Name: "integer-variants", Description: "INTEGER vs Integer32 variants", Benign: true, Mismatches: intVariants},
-		{Name: "other", Description: "other type differences", Benign: false, Mismatches: other},
+		{Name: "address-types", Description: "NetworkAddress vs IpAddress (SMIv1 legacy)", Class: classBenign, Mismatches: networkAddr},
+		{Name: "other", Description: "other type differences", Mismatches: other},
 	}
 }
 
 func categorizeEnums(mismatches []Mismatch) []MismatchCategory {
-	var overlap, gomibMoreValues, netsnmpMoreValues, valueDiff, other []Mismatch
+	var gomibMoreValues, netsnmpMoreValues, valueDiff, other []Mismatch
 
 	for i := range mismatches {
 		m := &mismatches[i]
-		if m.GomibModule != "" && m.NetSnmpModule != "" {
-			overlap = append(overlap, mismatches[i])
-			continue
-		}
-
 		gCount := strings.Count(m.Gomib, "(")
 		nCount := strings.Count(m.NetSnmp, "(")
 		switch {
@@ -925,11 +948,10 @@ func categorizeEnums(mismatches []Mismatch) []MismatchCategory {
 	}
 
 	return []MismatchCategory{
-		{Name: "overlap", Description: "same OID defined in different modules", Benign: true, Mismatches: overlap},
-		{Name: "gomib-more-values", Description: "gomib has more enum values (check MIB source)", Benign: false, Mismatches: gomibMoreValues},
-		{Name: "netsnmp-more-values", Description: "net-snmp has more enum values (check for import shadowing)", Benign: false, Mismatches: netsnmpMoreValues},
-		{Name: "enum-values", Description: "different enum names or numbers", Benign: false, Mismatches: valueDiff},
-		{Name: "other", Description: "uncategorized", Benign: false, Mismatches: other},
+		{Name: "gomib-more-values", Description: "gomib has more enum values (check MIB source)", Mismatches: gomibMoreValues},
+		{Name: "netsnmp-more-values", Description: "net-snmp has more enum values (check for import shadowing)", Mismatches: netsnmpMoreValues},
+		{Name: "enum-values", Description: "different enum names or numbers", Mismatches: valueDiff},
+		{Name: "other", Description: "uncategorized", Mismatches: other},
 	}
 }
 
@@ -968,10 +990,10 @@ func categorizeByCommaCount(mismatches []Mismatch, field, label string) []Mismat
 	}
 
 	return []MismatchCategory{
-		{Name: "netsnmp-more-" + field, Description: "net-snmp has more " + label + " (check for unresolved refs)", Benign: false, Mismatches: netsnmpMore},
-		{Name: "gomib-more-" + field, Description: "gomib has more " + label, Benign: false, Mismatches: gomibMore},
-		{Name: "different-" + field, Description: "same count but different " + field + " names", Benign: false, Mismatches: different},
-		{Name: "other", Description: "uncategorized", Benign: false, Mismatches: other},
+		{Name: "netsnmp-more-" + field, Description: "net-snmp has more " + label + " (check for unresolved refs)", Mismatches: netsnmpMore},
+		{Name: "gomib-more-" + field, Description: "gomib has more " + label, Mismatches: gomibMore},
+		{Name: "different-" + field, Description: "same count but different " + field + " names", Mismatches: different},
+		{Name: "other", Description: "uncategorized", Mismatches: other},
 	}
 }
 
@@ -1036,17 +1058,17 @@ func parseRangeValues(s string) []int64 {
 	return vals
 }
 
-func printFieldAccuracy(w io.Writer, name string, c CountPair) {
-	total := c.Match + c.Mismatch + c.Missing
+func printFieldAgreement(w io.Writer, name string, c CountPair) {
+	total := c.Match + c.Mismatch + c.Missing + c.ModuleOverlap
 	if total == 0 {
 		return
 	}
-	pct := 100.0 * float64(c.Match) / float64(total)
+	fmt.Fprintf(w, "  %-10s %5d match, %5d mismatch", name+":", c.Match, c.Mismatch)
 	if c.Missing > 0 {
-		fmt.Fprintf(w, "  %-10s %5d match, %5d mismatch, %5d missing (%.1f%% accurate)\n",
-			name+":", c.Match, c.Mismatch, c.Missing, pct)
-	} else {
-		fmt.Fprintf(w, "  %-10s %5d match, %5d mismatch (%.1f%% accurate)\n",
-			name+":", c.Match, c.Mismatch, pct)
+		fmt.Fprintf(w, ", %5d missing", c.Missing)
 	}
+	if c.ModuleOverlap > 0 {
+		fmt.Fprintf(w, ", %5d module overlap", c.ModuleOverlap)
+	}
+	fmt.Fprintf(w, " (%.1f%% agreement)\n", 100*float64(c.Match)/float64(total))
 }
