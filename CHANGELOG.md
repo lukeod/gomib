@@ -30,7 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `gomib-netsnmp fixturegen` exits with an error if any requested module yields no nodes. Fixture generation and validation use the supplied MIB search paths, ignore `MIBFILES`, and fail if net-snmp reports parse errors. Validation rejects duplicate OID keys. Unnamed arcs receive stable OID-based labels. Validation also accepts net-snmp's earlier counter-based labels.
-- `gomib-netsnmp compare` reports field differences between definitions from different modules at the same OID as `module_overlap` in JSON details and field counts. Module-scoped comparisons retain the counterpart at each selected OID. Type comparisons use object syntax for OBJECT-TYPE definitions and the macro kind for other definitions. The `-investigate` filter applies to both text and JSON details.
+- `gomib-netsnmp compare` reports field differences between definitions from different modules at the same OID as `module_overlap` in JSON details and field counts. Module-scoped comparisons retain the counterpart at each selected OID. Type comparisons use object syntax for OBJECT-TYPE definitions and the macro kind for other definitions. The `-investigate` filter retains module-selection differences in text and JSON. Comparisons include one-sided field values and AUGMENTS targets, and report unavailable values separately.
 - Move the repository to the `gosnmp` organization and update documentation, badges, tooling, and repository links
 - Update the copyright holder from `golangsnmp` to `gosnmp`
 

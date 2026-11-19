@@ -3,11 +3,11 @@
 package main
 
 import (
-	"cmp"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -116,37 +116,29 @@ Options:
 func compareTables(netsnmp, gomib map[string]*NormalizedNode, detailed bool) *TableComparisonResult {
 	result := &TableComparisonResult{}
 
-	type rowEntry struct {
-		oid   string
-		node  *NormalizedNode
-		gomib *NormalizedNode
-	}
-
-	var rows []rowEntry
-	for oid, node := range netsnmp {
-		if len(node.Indexes) > 0 || node.Augments != "" {
-			rows = append(rows, rowEntry{
-				oid:   oid,
-				node:  node,
-				gomib: gomib[oid],
-			})
+	// A row may carry INDEX or AUGMENTS on only one side.
+	rowOIDs := make(map[string]bool)
+	for _, tree := range []map[string]*NormalizedNode{netsnmp, gomib} {
+		for oid, node := range tree {
+			if len(node.Indexes) > 0 || node.Augments != "" {
+				rowOIDs[oid] = true
+			}
 		}
 	}
-
-	slices.SortFunc(rows, func(a, b rowEntry) int {
-		return cmp.Compare(a.oid, b.oid)
-	})
-
-	result.TotalTables = len(rows)
-
-	for _, row := range rows {
-		ns := row.node
-		g := row.gomib
-
+	result.TotalTables = len(rowOIDs)
+	for _, oid := range slices.Sorted(maps.Keys(rowOIDs)) {
+		ns, g := netsnmp[oid], gomib[oid]
+		if ns == nil {
+			result.IndexMismatches = append(result.IndexMismatches, TableMismatch{RowName: g.Name, Module: g.Module, OID: oid, Field: "missing", Gomib: indexString(g.Indexes), NetSnmp: "(not found)"})
+			if detailed {
+				result.Tables = append(result.Tables, TableComparison{RowName: g.Name, Module: g.Module, OID: oid, GomibIndex: g.Indexes, GomibAug: g.Augments})
+			}
+			continue
+		}
 		tc := TableComparison{
 			RowName:      ns.Name,
 			Module:       ns.Module,
-			OID:          row.oid,
+			OID:          oid,
 			NetSnmpIndex: ns.Indexes,
 			NetSnmpAug:   ns.Augments,
 		}
@@ -163,7 +155,7 @@ func compareTables(netsnmp, gomib map[string]*NormalizedNode, detailed bool) *Ta
 				result.IndexMismatches = append(result.IndexMismatches, TableMismatch{
 					RowName: ns.Name,
 					Module:  ns.Module,
-					OID:     row.oid,
+					OID:     oid,
 					Field:   "INDEX",
 					Gomib:   indexString(g.Indexes),
 					NetSnmp: indexString(ns.Indexes),
@@ -178,7 +170,7 @@ func compareTables(netsnmp, gomib map[string]*NormalizedNode, detailed bool) *Ta
 					result.AugmentMisses = append(result.AugmentMisses, TableMismatch{
 						RowName: ns.Name,
 						Module:  ns.Module,
-						OID:     row.oid,
+						OID:     oid,
 						Field:   "AUGMENTS",
 						Gomib:   g.Augments,
 						NetSnmp: ns.Augments,
@@ -189,7 +181,7 @@ func compareTables(netsnmp, gomib map[string]*NormalizedNode, detailed bool) *Ta
 			result.IndexMismatches = append(result.IndexMismatches, TableMismatch{
 				RowName: ns.Name,
 				Module:  ns.Module,
-				OID:     row.oid,
+				OID:     oid,
 				Field:   "missing",
 				Gomib:   "(not found)",
 				NetSnmp: indexString(ns.Indexes),

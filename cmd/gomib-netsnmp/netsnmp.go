@@ -58,29 +58,29 @@ package main
 #define MIB_STATUS_DEPRECATED  39
 #define MIB_STATUS_CURRENT     57
 
-// Node info structure to pass to Go
+// Borrowed tree strings are copied into Go before shutdown_mib.
 typedef struct {
     char oid[256];
-    char name[128];
-    char module[128];
+    const char* name;
+    const char* module;
     int type;
     int access;
     int status;
-    char hint[64];
-    char tc_name[128];
-    char units[64];
+    const char* hint;
+    const char* tc_name;
+    const char* units;
     int enum_count;
     int* enum_values;
     char** enum_names;
     int index_count;
     char** indexes;
     int* implied_flags;
-    char augments[128];
+    const char* augments;
     // Additional fields
     int range_count;
     int* range_lows;
     int* range_highs;
-    char default_value[256];
+    const char* default_value;
     int varbind_count;
     char** varbinds;
     char reference[512];
@@ -112,22 +112,21 @@ void collect_node(struct tree* tp) {
 
     build_oid_string(tp, n->oid, sizeof(n->oid));
 
-    if (tp->label) strncpy(n->name, tp->label, sizeof(n->name) - 1);
+    n->name = tp->label;
 
     struct module* mod = find_module(tp->modid);
-    if (mod && mod->name) strncpy(n->module, mod->name, sizeof(n->module) - 1);
+    if (mod) n->module = mod->name;
 
     n->type = tp->type;
     n->access = tp->access;
     n->status = tp->status;
 
-    if (tp->hint) strncpy(n->hint, tp->hint, sizeof(n->hint) - 1);
-    if (tp->units) strncpy(n->units, tp->units, sizeof(n->units) - 1);
-    if (tp->augments) strncpy(n->augments, tp->augments, sizeof(n->augments) - 1);
+    n->hint = tp->hint;
+    n->units = tp->units;
+    n->augments = tp->augments;
 
     if (tp->tc_index >= 0) {
-        const char* tc = get_tc_descriptor(tp->tc_index);
-        if (tc) strncpy(n->tc_name, tc, sizeof(n->tc_name) - 1);
+        n->tc_name = get_tc_descriptor(tp->tc_index);
     }
 
     // Collect enums
@@ -191,9 +190,7 @@ void collect_node(struct tree* tp) {
     }
 
     // Collect default value
-    if (tp->defaultValue) {
-        strncpy(n->default_value, tp->defaultValue, sizeof(n->default_value) - 1);
-    }
+    n->default_value = tp->defaultValue;
 
     // Collect varbinds (OBJECTS clause for notifications)
     struct varbind_list* vb = tp->varbinds;
@@ -416,16 +413,16 @@ func collectNetSnmpNodes() map[string]*NormalizedNode {
 
 		node := &NormalizedNode{
 			OID:          oid,
-			Name:         C.GoString(&cNode.name[0]),
-			Module:       C.GoString(&cNode.module[0]),
+			Name:         C.GoString(cNode.name),
+			Module:       C.GoString(cNode.module),
 			Type:         C.GoString(C.type_to_string(cNode._type)),
 			Access:       C.GoString(C.access_to_string(cNode.access)),
 			Status:       C.GoString(C.status_to_string(cNode.status)),
-			Hint:         C.GoString(&cNode.hint[0]),
-			TCName:       C.GoString(&cNode.tc_name[0]),
-			Units:        C.GoString(&cNode.units[0]),
-			Augments:     C.GoString(&cNode.augments[0]),
-			DefaultValue: C.GoString(&cNode.default_value[0]),
+			Hint:         C.GoString(cNode.hint),
+			TCName:       C.GoString(cNode.tc_name),
+			Units:        C.GoString(cNode.units),
+			Augments:     C.GoString(cNode.augments),
+			DefaultValue: C.GoString(cNode.default_value),
 			Reference:    C.GoString(&cNode.reference[0]),
 			NodeType:     C.GoString(C.type_to_string(cNode._type)),
 			EnumValues:   make(map[int]string),

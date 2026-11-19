@@ -42,8 +42,11 @@ type NormalizedNode struct {
 	Reference    string         // REFERENCE clause
 
 	// Gomib's preferred OID owner can differ from its attached definitions.
-	objectModule       string
-	notificationModule string
+	objectName, notificationName string
+	smiv1Access                  bool
+	rangesUnavailable            bool
+	objectModule                 string
+	notificationModule           string
 }
 
 // RangeInfo holds a min/max constraint pair.
@@ -235,7 +238,9 @@ func gomibNodeType(node *mib.Node, oid mib.OID) string {
 func normalizeGomibObject(n *NormalizedNode, obj *mib.Object) {
 	if mod := obj.Module(); mod != nil {
 		n.objectModule = mod.Name()
+		n.smiv1Access = mod.Language() == mib.LanguageSMIv1
 	}
+	n.objectName = obj.Name()
 	n.Type = normalizeGomibType(obj.Type())
 	n.Access = obj.Access().String()
 	n.Status = obj.Status().String()
@@ -261,6 +266,8 @@ func normalizeGomibObject(n *NormalizedNode, obj *mib.Object) {
 		high, highOK := r.Max.AsInt64()
 		if lowOK && highOK {
 			n.Ranges = append(n.Ranges, RangeInfo{Low: low, High: high})
+		} else {
+			n.rangesUnavailable = true
 		}
 	}
 	for _, r := range obj.EffectiveSizes() {
@@ -268,6 +275,8 @@ func normalizeGomibObject(n *NormalizedNode, obj *mib.Object) {
 		high, highOK := r.Max.AsInt64()
 		if lowOK && highOK {
 			n.Ranges = append(n.Ranges, RangeInfo{Low: low, High: high})
+		} else {
+			n.rangesUnavailable = true
 		}
 	}
 
@@ -298,6 +307,7 @@ func normalizeGomibNotification(n *NormalizedNode, notif *mib.Notification) {
 	if mod := notif.Module(); mod != nil {
 		n.notificationModule = mod.Name()
 	}
+	n.notificationName = notif.Name()
 	n.Status = notif.Status().String()
 	n.Reference = notif.Reference()
 	for _, vb := range notif.Objects() {
