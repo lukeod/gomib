@@ -207,13 +207,6 @@ func compareTables(netsnmp, gomib map[string]*NormalizedNode, detailed bool) *Ta
 	return result
 }
 
-func getTableName(rowName string) string {
-	if base, ok := strings.CutSuffix(rowName, "Entry"); ok {
-		return base + "Table"
-	}
-	return rowName + "Table"
-}
-
 func printTableComparisonResult(w io.Writer, result *TableComparisonResult, detailed bool) {
 	fmt.Fprintln(w, strings.Repeat("=", 70))
 	fmt.Fprintln(w, "TABLE COMPARISON RESULTS")

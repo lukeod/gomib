@@ -22,8 +22,8 @@ func (c *cli) cmdFixturegen(args []string) int {
 		_, _ = fmt.Fprintf(fs.Output(), `Usage: gomib-netsnmp fixturegen [options] MODULE [MODULE...]
 
 Generate JSON fixture files from net-snmp for ground-truth testing.
-Each module produces a JSON file containing all NormalizedNode entries
-keyed by OID.
+Each module is loaded independently with its imports and produces a JSON
+file containing its NormalizedNode entries keyed by OID.
 
 Options:
 `)
@@ -41,17 +41,13 @@ Options:
 		return 1
 	}
 
-	mibPaths := c.paths
-
 	fmt.Fprintln(os.Stderr, "Loading MIBs with net-snmp...")
-	netsnmpNodes, err := loadNetSnmpNodes(mibPaths, modules)
-	if err != nil {
-		cliutil.PrintError("net-snmp load failed: %v", err)
-		return 1
-	}
-
 	for _, mod := range modules {
-		filtered := filterByModules(netsnmpNodes, []string{mod})
+		filtered, err := loadFixtureNodes(c.paths, mod)
+		if err != nil {
+			cliutil.PrintError("net-snmp load failed for %s: %v", mod, err)
+			return 1
+		}
 		if len(filtered) == 0 {
 			fmt.Fprintf(os.Stderr, "warning: no nodes found for module %s\n", mod)
 			continue

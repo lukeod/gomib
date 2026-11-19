@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- Remove `gomib-netsnmp testgen`. Use `fixturegen` to generate JSON fixtures and `validate` to check them against net-snmp. The `validate -tests` option now takes a directory of fixture files.
 - Remove the Go Report Card badge from the README
 
 ## [0.13.2] - 2026-08-13

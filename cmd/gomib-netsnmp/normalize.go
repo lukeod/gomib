@@ -116,8 +116,18 @@ func loadNetSnmpNodes(mibPaths, modules []string) (map[string]*NormalizedNode, e
 	}
 
 	mibDir := strings.Join(allDirs, ":")
-	initNetSnmp(mibDir, modules)
-	return collectNetSnmpNodes(), nil
+	return readNetSnmpNodes(mibDir, modules), nil
+}
+
+// Load each fixture module with just its imports so other requested modules
+// cannot take ownership of its OIDs in net-snmp's shared tree.
+func loadFixtureNodes(mibPaths []string, module string) (map[string]*NormalizedNode, error) {
+	modules := []string{module}
+	nodes, err := loadNetSnmpNodes(mibPaths, modules)
+	if err != nil {
+		return nil, err
+	}
+	return filterByModules(nodes, modules), nil
 }
 
 func loadGomibNodes(mibPaths, modules []string) (map[string]*NormalizedNode, error) {

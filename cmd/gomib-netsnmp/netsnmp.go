@@ -379,7 +379,7 @@ import (
 	"unsafe"
 )
 
-func initNetSnmp(mibDir string, modules []string) {
+func readNetSnmpNodes(mibDir string, modules []string) map[string]*NormalizedNode {
 	cMibDir := C.CString(mibDir)
 	defer C.free(unsafe.Pointer(cMibDir))
 
@@ -390,6 +390,8 @@ func initNetSnmp(mibDir string, modules []string) {
 		defer C.free(unsafe.Pointer(modList))
 		C.init_netsnmp_modules(cMibDir, modList)
 	}
+	defer C.shutdown_mib()
+	return collectNetSnmpNodes()
 }
 
 func collectNetSnmpNodes() map[string]*NormalizedNode {

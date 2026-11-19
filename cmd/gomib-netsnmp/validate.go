@@ -3,65 +3,51 @@
 package main
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/json"
 	"flag"
 	"fmt"
-	"go/ast"
-	"go/parser"
-	"go/token"
-	"io"
-	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/gosnmp/gomib/cmd/internal/cliutil"
 )
 
-// ValidationResult tallies test cases checked against net-snmp ground truth.
-type ValidationResult struct {
+type validationResult struct {
 	FilesChecked   int               `json:"files_checked"`
 	TestsValidated int               `json:"tests_validated"`
 	TestsPassed    int               `json:"tests_passed"`
 	TestsFailed    int               `json:"tests_failed"`
-	Failures       []ValidationIssue `json:"failures,omitempty"`
-	Warnings       []ValidationIssue `json:"warnings,omitempty"`
+	Failures       []validationIssue `json:"failures,omitempty"`
 }
 
-// ValidationIssue describes a test case that disagrees with net-snmp.
-type ValidationIssue struct {
-	File     string `json:"file"`
-	TestName string `json:"test_name"`
-	Field    string `json:"field"`
-	Expected string `json:"expected"`
-	Actual   string `json:"actual"`
-	Message  string `json:"message"`
+type validationIssue struct {
+	File    string `json:"file"`
+	OID     string `json:"oid"`
+	Message string `json:"message"`
 }
 
 func (c *cli) cmdValidate(args []string) int {
-	flagSet := flag.NewFlagSet("validate", flag.ContinueOnError)
-	testDir := flagSet.String("tests", "", "Directory containing test files (default: ./integration)")
-
-	flagSet.Usage = func() {
-		fmt.Fprintf(flagSet.Output(), `Usage: gomib-netsnmp validate [options]
-
-Reads existing test cases and validates against net-snmp:
-- Reports mismatches
-- Identifies obsolete tests
-- Suggests corrections
-
-Options:
-`)
-		flagSet.PrintDefaults()
+	flags := flag.NewFlagSet("validate", flag.ContinueOnError)
+	dir := flags.String("tests", "testdata/fixtures/netsnmp", "Directory of MODULE.json files written by fixturegen")
+	if err := flags.Parse(args); err != nil {
+		return 1
 	}
-
-	if err := flagSet.Parse(args); err != nil {
+	if flags.NArg() != 0 {
+		cliutil.PrintError("unexpected argument %q", flags.Arg(0))
 		return 1
 	}
 
-	mibPaths := c.paths
+	result, err := validateFixtures(*dir, c.paths)
+	if err != nil {
+		cliutil.PrintError("%v", err)
+		return 1
+	}
 
 	out, cleanup, err := c.getOutput()
 	if err != nil {
@@ -69,21 +55,6 @@ Options:
 		return 1
 	}
 	defer cleanup()
-
-	fmt.Fprintln(os.Stderr, "Loading MIBs with net-snmp...")
-	netsnmpNodes, err := loadNetSnmpNodes(mibPaths, nil)
-	if err != nil {
-		cliutil.PrintError("net-snmp load failed: %v", err)
-		return 1
-	}
-	fmt.Fprintf(os.Stderr, "Loaded %d nodes from net-snmp\n", len(netsnmpNodes))
-
-	dir := *testDir
-	if dir == "" {
-		dir = "./integration"
-	}
-
-	result := validateTestFiles(dir, netsnmpNodes)
 
 	if c.jsonOutput {
 		enc := json.NewEncoder(out)
@@ -93,225 +64,91 @@ Options:
 			return 1
 		}
 	} else {
-		printValidationResult(out, result)
+		fmt.Fprintf(out, "%d fixtures checked, %d nodes compared, %d passed, %d failed\n",
+			result.FilesChecked, result.TestsValidated, result.TestsPassed, result.TestsFailed)
+		for _, issue := range result.Failures {
+			fmt.Fprintf(out, "%s: %s: %s\n", issue.File, issue.OID, issue.Message)
+		}
 	}
-
 	if result.TestsFailed > 0 {
 		return 1
 	}
 	return 0
 }
 
-func validateTestFiles(dir string, netsnmp map[string]*NormalizedNode) *ValidationResult {
-	result := &ValidationResult{}
-
-	byName := make(map[string]*NormalizedNode)
-	for _, node := range netsnmp {
-		if node.Name != "" {
-			key := node.Module + "::" + node.Name
-			byName[key] = node
-			byName[node.Name] = node
-		}
+func validateFixtures(dir string, mibPaths []string) (*validationResult, error) {
+	fixtures, err := readFixtures(dir)
+	if err != nil {
+		return nil, err
 	}
-
-	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+	result := &validationResult{FilesChecked: len(fixtures)}
+	for _, module := range slices.Sorted(maps.Keys(fixtures)) {
+		path := filepath.Join(dir, module+".json")
+		actual, err := loadFixtureNodes(mibPaths, module)
 		if err != nil {
-			return nil //nolint:nilerr // intentionally skip inaccessible entries
+			return nil, fmt.Errorf("%s: %w", path, err)
 		}
-		if !d.IsDir() && strings.HasSuffix(path, "_test.go") {
-			result.FilesChecked++
-			validateFile(path, byName, result)
-		}
-		return nil
-	})
-	if err != nil {
-		result.Warnings = append(result.Warnings, ValidationIssue{
-			Message: fmt.Sprintf("error walking directory: %v", err),
-		})
+		result.compareFixture(path, fixtures[module], actual)
 	}
-
-	return result
+	result.TestsFailed = len(result.Failures)
+	result.TestsPassed = result.TestsValidated - result.TestsFailed
+	return result, nil
 }
 
-func validateFile(path string, netsnmp map[string]*NormalizedNode, result *ValidationResult) {
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, path, nil, parser.ParseComments)
+func readFixtures(dir string) (map[string]map[string]*NormalizedNode, error) {
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		result.Warnings = append(result.Warnings, ValidationIssue{
-			File:    path,
-			Message: fmt.Sprintf("parse error: %v", err),
-		})
-		return
+		return nil, err
 	}
-
-	ast.Inspect(f, func(n ast.Node) bool {
-		cl, ok := n.(*ast.CompositeLit)
-		if !ok {
-			return true
-		}
-
-		testCase := extractTableTestCase(cl)
-		if testCase != nil {
-			validateTableTestCase(path, testCase, netsnmp, result)
-		}
-
-		return true
-	})
-}
-
-type extractedTestCase struct {
-	TableName  string
-	RowName    string
-	Module     string
-	IndexNames []string
-	HasImplied bool
-}
-
-func extractTableTestCase(cl *ast.CompositeLit) *extractedTestCase {
-	tc := &extractedTestCase{}
-	hasRowName := false
-	hasIndexNames := false
-
-	for _, elt := range cl.Elts {
-		kv, ok := elt.(*ast.KeyValueExpr)
-		if !ok {
+	fixtures := make(map[string]map[string]*NormalizedNode)
+	for _, entry := range entries {
+		module, ok := strings.CutSuffix(entry.Name(), ".json")
+		if !ok || entry.IsDir() {
 			continue
 		}
-
-		key, ok := kv.Key.(*ast.Ident)
-		if !ok {
-			continue
+		path := filepath.Join(dir, entry.Name())
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
 		}
-
-		switch key.Name {
-		case "TableName":
-			if lit, ok := kv.Value.(*ast.BasicLit); ok && lit.Kind == token.STRING {
-				tc.TableName, _ = strconv.Unquote(lit.Value)
-			}
-		case "RowName":
-			if lit, ok := kv.Value.(*ast.BasicLit); ok && lit.Kind == token.STRING {
-				tc.RowName, _ = strconv.Unquote(lit.Value)
-				hasRowName = true
-			}
-		case "Module":
-			if lit, ok := kv.Value.(*ast.BasicLit); ok && lit.Kind == token.STRING {
-				tc.Module, _ = strconv.Unquote(lit.Value)
-			}
-		case "IndexNames":
-			if cl, ok := kv.Value.(*ast.CompositeLit); ok {
-				for _, e := range cl.Elts {
-					if lit, ok := e.(*ast.BasicLit); ok && lit.Kind == token.STRING {
-						s, _ := strconv.Unquote(lit.Value)
-						tc.IndexNames = append(tc.IndexNames, s)
-					}
-				}
-				hasIndexNames = true
-			}
-		case "HasImplied":
-			if id, ok := kv.Value.(*ast.Ident); ok {
-				tc.HasImplied = id.Name == "true"
-			}
+		var nodes map[string]*NormalizedNode
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&nodes); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
 		}
+		if len(bytes.Trim(data[decoder.InputOffset():], " \t\r\n")) != 0 {
+			return nil, fmt.Errorf("%s: trailing data after fixture", path)
+		}
+		if len(nodes) == 0 {
+			return nil, fmt.Errorf("%s contains no fixture nodes", path)
+		}
+		fixtures[module] = nodes
 	}
-
-	if hasRowName && hasIndexNames {
-		return tc
+	if len(fixtures) == 0 {
+		return nil, fmt.Errorf("no JSON fixtures in %s", dir)
 	}
-	return nil
+	return fixtures, nil
 }
 
-func validateTableTestCase(file string, tc *extractedTestCase, netsnmp map[string]*NormalizedNode, result *ValidationResult) {
-	result.TestsValidated++
-
-	key := tc.Module + "::" + tc.RowName
-	nsNode := netsnmp[key]
-	if nsNode == nil {
-		nsNode = netsnmp[tc.RowName]
-	}
-
-	if nsNode == nil {
-		result.TestsFailed++
-		result.Failures = append(result.Failures, ValidationIssue{
-			File:     file,
-			TestName: tc.RowName,
-			Field:    "existence",
-			Expected: "found in net-snmp",
-			Actual:   "not found",
-			Message:  fmt.Sprintf("row %s::%s not found in net-snmp", tc.Module, tc.RowName),
-		})
-		return
-	}
-
-	var nsIndexNames []string
-	for _, idx := range nsNode.Indexes {
-		nsIndexNames = append(nsIndexNames, idx.Name)
-	}
-
-	if !slices.Equal(tc.IndexNames, nsIndexNames) {
-		result.TestsFailed++
-		result.Failures = append(result.Failures, ValidationIssue{
-			File:     file,
-			TestName: tc.RowName,
-			Field:    "IndexNames",
-			Expected: fmt.Sprintf("%v", nsIndexNames),
-			Actual:   fmt.Sprintf("%v", tc.IndexNames),
-			Message:  "index names mismatch",
-		})
-		return
-	}
-
-	nsHasImplied := false
-	for _, idx := range nsNode.Indexes {
-		if idx.Implied {
-			nsHasImplied = true
-			break
+func (r *validationResult) compareFixture(path string, fixture, actual map[string]*NormalizedNode) {
+	var issues []validationIssue
+	for oid, want := range fixture {
+		r.TestsValidated++
+		got, ok := actual[oid]
+		switch {
+		case !ok:
+			issues = append(issues, validationIssue{path, oid, "missing from net-snmp"})
+		case !reflect.DeepEqual(want, got):
+			issues = append(issues, validationIssue{path, oid, "node differs from net-snmp"})
 		}
 	}
-
-	if tc.HasImplied != nsHasImplied {
-		result.TestsFailed++
-		result.Failures = append(result.Failures, ValidationIssue{
-			File:     file,
-			TestName: tc.RowName,
-			Field:    "HasImplied",
-			Expected: strconv.FormatBool(nsHasImplied),
-			Actual:   strconv.FormatBool(tc.HasImplied),
-			Message:  "IMPLIED flag mismatch",
-		})
-		return
-	}
-
-	result.TestsPassed++
-}
-
-func printValidationResult(w io.Writer, result *ValidationResult) {
-	fmt.Fprintln(w, strings.Repeat("=", 70))
-	fmt.Fprintln(w, "TEST VALIDATION RESULTS")
-	fmt.Fprintln(w, strings.Repeat("=", 70))
-
-	fmt.Fprintf(w, "\nFiles checked:   %d\n", result.FilesChecked)
-	fmt.Fprintf(w, "Tests validated: %d\n", result.TestsValidated)
-	fmt.Fprintf(w, "Tests passed:    %d\n", result.TestsPassed)
-	fmt.Fprintf(w, "Tests failed:    %d\n", result.TestsFailed)
-
-	if len(result.Failures) > 0 {
-		fmt.Fprintf(w, "\nFailures:\n")
-		for _, f := range result.Failures {
-			fmt.Fprintf(w, "  %s: %s\n", f.TestName, f.Message)
-			fmt.Fprintf(w, "    file: %s\n", f.File)
-			fmt.Fprintf(w, "    expected: %s\n", f.Expected)
-			fmt.Fprintf(w, "    actual:   %s\n", f.Actual)
+	for oid := range actual {
+		if _, ok := fixture[oid]; !ok {
+			r.TestsValidated++
+			issues = append(issues, validationIssue{path, oid, "missing from fixture"})
 		}
 	}
-
-	if len(result.Warnings) > 0 {
-		fmt.Fprintf(w, "\nWarnings:\n")
-		for _, warn := range result.Warnings {
-			fmt.Fprintf(w, "  %s\n", warn.Message)
-		}
-	}
-
-	if result.TestsFailed == 0 && result.TestsValidated > 0 {
-		fmt.Fprintf(w, "\nAll tests validated successfully!\n")
-	}
+	slices.SortFunc(issues, func(a, b validationIssue) int { return cmp.Compare(a.OID, b.OID) })
+	r.Failures = append(r.Failures, issues...)
 }

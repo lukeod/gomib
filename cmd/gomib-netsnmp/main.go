@@ -19,8 +19,7 @@ Usage:
 Commands:
   compare    Full semantic comparison between gomib and net-snmp
   tables     Table-focused comparison (INDEX, AUGMENTS, columns)
-  testgen    Generate Go test cases from net-snmp ground truth
-  validate   Validate existing test cases against net-snmp
+  validate   Check JSON fixtures against net-snmp
   fixturegen Generate JSON fixture files from net-snmp ground truth
 
 Common options:
@@ -32,8 +31,7 @@ Common options:
 Examples:
   gomib-netsnmp compare -p /usr/share/snmp/mibs IF-MIB
   gomib-netsnmp tables -p ./testdata/corpus/primary SYNTHETIC-MIB
-  gomib-netsnmp testgen -type tables -p ./testdata SYNTHETIC-MIB
-  gomib-netsnmp validate -p ./testdata
+  gomib-netsnmp validate -p ./testdata/corpus/primary
 `
 
 type cli struct {
@@ -73,8 +71,6 @@ func run() int {
 		return c.cmdCompare(cmdArgs)
 	case "tables":
 		return c.cmdTables(cmdArgs)
-	case "testgen":
-		return c.cmdTestgen(cmdArgs)
 	case "validate":
 		return c.cmdValidate(cmdArgs)
 	case "fixturegen":
